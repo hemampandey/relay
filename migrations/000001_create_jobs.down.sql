@@ -8,3 +8,5 @@
 --   * Use IF EXISTS so running it on a half-migrated database doesn't fail.
 --
 -- Test it with:  make migrate-down   then   make migrate   (should succeed again)
+
+DROP TABLE IF EXISTS jobs;

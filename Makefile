@@ -6,7 +6,7 @@ LOCAL_ENV := RELAY_DATABASE_URL=postgres://relay:relay@localhost:5432/relay?sslm
              RELAY_REDIS_ADDR=localhost:6379
 
 .DEFAULT_GOAL := help
-.PHONY: help up down clean migrate migrate-down run-api test fmt lint integration loadtest chaos
+.PHONY: help up down clean migrate migrate-down migrate-force run-api test fmt lint integration loadtest chaos
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-14s %s\n", $$1, $$2}'
@@ -26,6 +26,10 @@ migrate: ## Apply all pending migrations
 
 migrate-down: ## Roll back the most recent migration
 	$(COMPOSE) run --rm migrate down 1
+
+migrate-force: ## Clear a "dirty" flag after a failed migration: make migrate-force V=1
+	@test -n "$(V)" || { echo "usage: make migrate-force V=<version>"; exit 1; }
+	$(COMPOSE) run --rm migrate force $(V)
 
 run-api: ## Run the API locally against the Compose databases
 	$(LOCAL_ENV) go run ./cmd/api

@@ -54,13 +54,29 @@ func TestLoad(t *testing.T) {
 				LogLevel:    slog.LevelDebug,
 			},
 		},
-		// TODO(me): add the failure cases. Each one only needs `name`, `env`
-		// and `wantErr` (leave `want` empty). Suggested cases:
-		//   1. RELAY_DATABASE_URL missing entirely      -> wantErr: "RELAY_DATABASE_URL is required"
-		//   2. RELAY_DATABASE_URL set to ""             -> same error
-		//   3. RELAY_LOG_LEVEL set to "loud"            -> wantErr: "RELAY_LOG_LEVEL"
-		// Hint: look at how Load checks `!ok || dbURL == ""` to see why
-		// cases 1 and 2 are different inputs that should give the same error.
+		{
+			// The key is not in the map at all, so lookup returns ok == false.
+			name:    "missing database URL",
+			env:     map[string]string{},
+			wantErr: "RELAY_DATABASE_URL is required",
+		},
+		{
+			// The key exists but is empty, so ok == true and dbURL == "".
+			// Load must reject this too, which is why it checks both.
+			name:    "empty database URL",
+			env:     map[string]string{"RELAY_DATABASE_URL": ""},
+			wantErr: "RELAY_DATABASE_URL is required",
+		},
+		{
+			// The database URL is valid on purpose: without it, Load would
+			// fail on the URL first and never reach the log-level check.
+			name: "invalid log level",
+			env: map[string]string{
+				"RELAY_DATABASE_URL": dbURL,
+				"RELAY_LOG_LEVEL":    "loud",
+			},
+			wantErr: "RELAY_LOG_LEVEL",
+		},
 	}
 
 	for _, tc := range tests {
