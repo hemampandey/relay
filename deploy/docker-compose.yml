@@ -1,10 +1,17 @@
-# Local development stack. Phase 0: Postgres + Redis + a migration runner.
-# The API, workers, scheduler, mock LLM, Prometheus and Grafana join in later phases.
+# Local development stack: Postgres, Redis, migrations, API, workers and the
+# mock LLM. The scheduler, Prometheus and Grafana join in later phases.
 #
 # Passwords here are for local development only. Real deployments read
 # secrets from environment variables / GitHub secrets (Phase 8).
 
 name: relay
+
+# Settings shared by the API and workers. `x-` keys are ignored by Compose
+# itself; the &anchor / *alias pair is plain YAML for "reuse this block".
+x-relay-env: &relay-env
+  RELAY_DATABASE_URL: postgres://relay:${RELAY_PG_PASSWORD:-relay}@postgres:5432/relay?sslmode=disable
+  RELAY_REDIS_ADDR: redis:6379
+  RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
 
 services:
   postgres:
@@ -53,6 +60,38 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+
+  mockllm:
+    build: { context: .., args: { CMD: mockllm } }
+    environment:
+      MOCK_LATENCY: ${MOCK_LATENCY:-200ms}
+      MOCK_TOKENS_OUT: ${MOCK_TOKENS_OUT:-150}
+
+  api:
+    build: { context: .., args: { CMD: api } }
+    environment:
+      <<: *relay-env
+      # Local development key only. Format: id:secret[,id:secret...]
+      RELAY_API_KEYS: ${RELAY_API_KEYS:-demo:dev-secret-key}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    build: { context: .., args: { CMD: worker } }
+    environment:
+      <<: *relay-env
+      RELAY_MOCKLLM_URL: http://mockllm:9000
+      RELAY_WORKER_CONCURRENCY: ${RELAY_WORKER_CONCURRENCY:-4}
+    # Two worker processes in the same consumer group share the work.
+    deploy:
+      replicas: 2
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      mockllm: { condition: service_started }
 
 volumes:
   pgdata:

@@ -1,19 +1,16 @@
 COMPOSE := docker compose -f deploy/docker-compose.yml
 GOLANGCI_VERSION := v2.16.0
 
-# Local-only connection settings, matching deploy/docker-compose.yml.
-LOCAL_ENV := RELAY_DATABASE_URL=postgres://relay:relay@localhost:5432/relay?sslmode=disable \
-             RELAY_REDIS_ADDR=localhost:6379
-
 .DEFAULT_GOAL := help
-.PHONY: help up down clean migrate migrate-down migrate-force run-api test fmt lint integration loadtest chaos
+.PHONY: help up down clean migrate migrate-down migrate-force logs ps test fmt lint integration loadtest chaos
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
-up: ## Start Postgres + Redis and apply migrations
+up: ## Build and start the whole stack (databases, migrations, api, workers, mock LLM)
 	$(COMPOSE) up -d --wait postgres redis
 	$(MAKE) migrate
+	$(COMPOSE) up -d --build --wait mockllm api worker
 
 down: ## Stop the stack (data is kept)
 	$(COMPOSE) down
@@ -31,8 +28,11 @@ migrate-force: ## Clear a "dirty" flag after a failed migration: make migrate-fo
 	@test -n "$(V)" || { echo "usage: make migrate-force V=<version>"; exit 1; }
 	$(COMPOSE) run --rm migrate force $(V)
 
-run-api: ## Run the API locally against the Compose databases
-	$(LOCAL_ENV) go run ./cmd/api
+logs: ## Follow logs of the api and workers
+	$(COMPOSE) logs -f api worker
+
+ps: ## Show running containers
+	$(COMPOSE) ps
 
 test: ## Unit tests with the race detector
 	go test -race -count=1 ./...
@@ -47,8 +47,8 @@ lint: ## Run golangci-lint (local binary if installed, otherwise Docker)
 		docker run --rm -v "$(CURDIR)":/app -w /app golangci/golangci-lint:$(GOLANGCI_VERSION) golangci-lint run; \
 	fi
 
-integration: ## Integration tests (Phase 1)
-	@echo "integration tests arrive in Phase 1"
+integration: ## Integration tests against real Postgres + Redis containers (needs Docker)
+	go test -race -count=1 -tags=integration ./integration/...
 
 loadtest: ## k6 load tests (Phase 6)
 	@echo "load tests arrive in Phase 6"

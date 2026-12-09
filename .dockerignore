@@ -1,0 +1,10 @@
+.git
+.github
+.env
+.env.*
+bin
+deploy
+docs
+loadtest
+chaos
+*.md
