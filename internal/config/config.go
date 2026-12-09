@@ -9,9 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
+	"strings"
+	"time"
 )
 
-// Config holds every setting a Relay process needs.
+// Config holds every setting a Relay process needs. Each binary uses only
+// the fields relevant to it.
 type Config struct {
 	// HTTPAddr is the address the API server listens on, e.g. ":8080".
 	HTTPAddr string
@@ -21,6 +25,26 @@ type Config struct {
 	RedisAddr string
 	// LogLevel controls which slog messages are printed (debug, info, warn, error).
 	LogLevel slog.Level
+
+	// APIKeys are the clients allowed to call the API (api only).
+	APIKeys []APIKey
+
+	// MockLLMURL is the base URL of the mock LLM server (worker only).
+	MockLLMURL string
+	// WorkerName identifies this worker in the Redis consumer group. If
+	// empty, the worker picks a name from its hostname and process ID.
+	WorkerName string
+	// WorkerConcurrency is how many jobs one worker process runs at once.
+	WorkerConcurrency int
+	// ProviderTimeout is the longest a single LLM call may take.
+	ProviderTimeout time.Duration
+}
+
+// APIKey pairs a public client identifier with its secret key. Only the ID
+// is ever stored in the database or written to logs.
+type APIKey struct {
+	ID     string
+	Secret string
 }
 
 // LookupFunc has the same signature as os.LookupEnv. Production code passes
@@ -33,8 +57,10 @@ type LookupFunc func(key string) (value string, ok bool)
 // or a value cannot be parsed.
 func Load(lookup LookupFunc) (Config, error) {
 	cfg := Config{
-		HTTPAddr:  getOr(lookup, "RELAY_HTTP_ADDR", ":8080"),
-		RedisAddr: getOr(lookup, "RELAY_REDIS_ADDR", "localhost:6379"),
+		HTTPAddr:   getOr(lookup, "RELAY_HTTP_ADDR", ":8080"),
+		RedisAddr:  getOr(lookup, "RELAY_REDIS_ADDR", "localhost:6379"),
+		MockLLMURL: getOr(lookup, "RELAY_MOCKLLM_URL", "http://localhost:9000"),
+		WorkerName: getOr(lookup, "RELAY_WORKER_NAME", ""),
 	}
 
 	dbURL, ok := lookup("RELAY_DATABASE_URL")
@@ -52,7 +78,42 @@ func Load(lookup LookupFunc) (Config, error) {
 		return Config{}, fmt.Errorf("parse RELAY_LOG_LEVEL: %w", err)
 	}
 
+	keys, err := parseAPIKeys(getOr(lookup, "RELAY_API_KEYS", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("parse RELAY_API_KEYS: %w", err)
+	}
+	cfg.APIKeys = keys
+
+	concurrency, err := strconv.Atoi(getOr(lookup, "RELAY_WORKER_CONCURRENCY", "4"))
+	if err != nil || concurrency < 1 {
+		return Config{}, fmt.Errorf("RELAY_WORKER_CONCURRENCY must be a positive integer")
+	}
+	cfg.WorkerConcurrency = concurrency
+
+	timeout, err := time.ParseDuration(getOr(lookup, "RELAY_PROVIDER_TIMEOUT", "90s"))
+	if err != nil || timeout <= 0 {
+		return Config{}, fmt.Errorf("RELAY_PROVIDER_TIMEOUT must be a positive duration like 90s")
+	}
+	cfg.ProviderTimeout = timeout
+
 	return cfg, nil
+}
+
+// parseAPIKeys parses "id1:secret1,id2:secret2". An empty string gives no keys.
+func parseAPIKeys(s string) ([]APIKey, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var keys []APIKey
+	for _, pair := range strings.Split(s, ",") {
+		// strings.Cut splits on the first ":" and reports whether it found one.
+		id, secret, found := strings.Cut(strings.TrimSpace(pair), ":")
+		if !found || id == "" || secret == "" {
+			return nil, fmt.Errorf("entry %q must look like id:secret", id)
+		}
+		keys = append(keys, APIKey{ID: id, Secret: secret})
+	}
+	return keys, nil
 }
 
 // getOr returns the value of key, or def if the variable is unset or empty.

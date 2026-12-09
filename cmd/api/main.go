@@ -1,9 +1,8 @@
 // Command api runs Relay's HTTP API.
-//
-// Phase 0 only serves /healthz. The job endpoints arrive in Phase 1.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,7 +10,13 @@ import (
 	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/hemampandey/relay/internal/api"
 	"github.com/hemampandey/relay/internal/config"
+	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/queue"
 )
 
 func main() {
@@ -28,14 +33,35 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	if len(cfg.APIKeys) == 0 {
+		return errors.New("RELAY_API_KEYS must contain at least one id:secret pair")
+	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	ctx := context.Background()
+
+	// A pool keeps several Postgres connections open and lends them to
+	// concurrent requests, instead of reconnecting for every query.
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect to postgres: %w", err)
+	}
+	defer pool.Close()
+
+	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+	defer func() { _ = rdb.Close() }()
 
 	srv := &http.Server{
-		Addr:    cfg.HTTPAddr,
-		Handler: newRouter(),
-		// Without a header timeout, a client that opens a connection and
-		// sends headers very slowly can hold it open forever (Slowloris).
+		Addr: cfg.HTTPAddr,
+		Handler: api.New(api.Deps{
+			Repo:   job.NewRepository(pool),
+			Queue:  queue.New(rdb),
+			DB:     pool,
+			Keys:   cfg.APIKeys,
+			Logger: logger,
+		}).Routes(),
+		// Without a header timeout, a client that sends headers very slowly
+		// can hold a connection open forever (Slowloris).
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -46,20 +72,4 @@ func run() error {
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
 	}
 	return nil
-}
-
-// newRouter wires URL patterns to handlers. Keeping it separate from run
-// lets tests exercise the routes without opening a real network port.
-func newRouter() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", handleHealthz)
-	return mux
-}
-
-// handleHealthz is the liveness check: it answers 200 as long as the
-// process is up. It deliberately does not check Redis or Postgres; that is
-// the job of /readyz (Phase 1).
-func handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
 }

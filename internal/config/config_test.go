@@ -3,6 +3,7 @@ package config
 import (
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -33,25 +34,38 @@ func TestLoad(t *testing.T) {
 			name: "defaults applied when only required vars are set",
 			env:  map[string]string{"RELAY_DATABASE_URL": dbURL},
 			want: Config{
-				HTTPAddr:    ":8080",
-				DatabaseURL: dbURL,
-				RedisAddr:   "localhost:6379",
-				LogLevel:    slog.LevelInfo,
+				HTTPAddr:          ":8080",
+				DatabaseURL:       dbURL,
+				RedisAddr:         "localhost:6379",
+				LogLevel:          slog.LevelInfo,
+				MockLLMURL:        "http://localhost:9000",
+				WorkerConcurrency: 4,
+				ProviderTimeout:   90 * time.Second,
 			},
 		},
 		{
 			name: "every value overridden",
 			env: map[string]string{
-				"RELAY_HTTP_ADDR":    ":9090",
-				"RELAY_DATABASE_URL": dbURL,
-				"RELAY_REDIS_ADDR":   "redis:6379",
-				"RELAY_LOG_LEVEL":    "debug",
+				"RELAY_HTTP_ADDR":          ":9090",
+				"RELAY_DATABASE_URL":       dbURL,
+				"RELAY_REDIS_ADDR":         "redis:6379",
+				"RELAY_LOG_LEVEL":          "debug",
+				"RELAY_API_KEYS":           "alice:s1, bob:s2",
+				"RELAY_MOCKLLM_URL":        "http://mockllm:9000",
+				"RELAY_WORKER_NAME":        "worker-a",
+				"RELAY_WORKER_CONCURRENCY": "8",
+				"RELAY_PROVIDER_TIMEOUT":   "30s",
 			},
 			want: Config{
-				HTTPAddr:    ":9090",
-				DatabaseURL: dbURL,
-				RedisAddr:   "redis:6379",
-				LogLevel:    slog.LevelDebug,
+				HTTPAddr:          ":9090",
+				DatabaseURL:       dbURL,
+				RedisAddr:         "redis:6379",
+				LogLevel:          slog.LevelDebug,
+				APIKeys:           []APIKey{{ID: "alice", Secret: "s1"}, {ID: "bob", Secret: "s2"}},
+				MockLLMURL:        "http://mockllm:9000",
+				WorkerName:        "worker-a",
+				WorkerConcurrency: 8,
+				ProviderTimeout:   30 * time.Second,
 			},
 		},
 		{
@@ -76,6 +90,22 @@ func TestLoad(t *testing.T) {
 				"RELAY_LOG_LEVEL":    "loud",
 			},
 			wantErr: "RELAY_LOG_LEVEL",
+		},
+		{
+			name: "API key without a secret",
+			env: map[string]string{
+				"RELAY_DATABASE_URL": dbURL,
+				"RELAY_API_KEYS":     "alice",
+			},
+			wantErr: "RELAY_API_KEYS",
+		},
+		{
+			name: "zero worker concurrency",
+			env: map[string]string{
+				"RELAY_DATABASE_URL":       dbURL,
+				"RELAY_WORKER_CONCURRENCY": "0",
+			},
+			wantErr: "RELAY_WORKER_CONCURRENCY",
 		},
 	}
 
