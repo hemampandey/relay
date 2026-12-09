@@ -1,0 +1,59 @@
+# Local development stack. Phase 0: Postgres + Redis + a migration runner.
+# The API, workers, scheduler, mock LLM, Prometheus and Grafana join in later phases.
+#
+# Passwords here are for local development only. Real deployments read
+# secrets from environment variables / GitHub secrets (Phase 8).
+
+name: relay
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: ${RELAY_PG_PASSWORD:-relay}
+      POSTGRES_DB: relay
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7-alpine
+    # appendonly turns on Redis's write-ahead log (AOF), so queued stream
+    # messages survive a Redis restart instead of living only in memory.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  # One-shot container: applies migrations and exits. It sits in the "tools"
+  # profile so `docker compose up` doesn't start it; the Makefile runs it
+  # explicitly with `docker compose run --rm migrate up`.
+  migrate:
+    image: migrate/migrate:v4.18.3
+    profiles: ["tools"]
+    volumes:
+      - ../migrations:/migrations:ro
+    entrypoint:
+      - migrate
+      - -path=/migrations
+      - -database=postgres://relay:${RELAY_PG_PASSWORD:-relay}@postgres:5432/relay?sslmode=disable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  redisdata:
