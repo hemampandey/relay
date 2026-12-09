@@ -1,0 +1,73 @@
+// Command worker runs jobs from the Redis queue.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
+
+	"github.com/hemampandey/relay/internal/config"
+	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/provider"
+	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/worker"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "worker:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load(os.LookupEnv)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	name := cfg.WorkerName
+	if name == "" {
+		// In Docker the hostname is the container ID, which is unique.
+		// Adding the PID keeps two local `go run` processes apart too.
+		host, _ := os.Hostname()
+		name = fmt.Sprintf("%s-%d", host, os.Getpid())
+	}
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+
+	// signal.NotifyContext returns a context that is cancelled when the
+	// process gets Ctrl+C (SIGINT) or `docker stop` (SIGTERM). Every loop and
+	// call below receives this ctx, so one signal tells them all to stop.
+	// (Phase 3 turns this into a full graceful shutdown with a deadline.)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("connect to postgres: %w", err)
+	}
+	defer pool.Close()
+
+	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+	defer func() { _ = rdb.Close() }()
+
+	w := worker.New(worker.Config{
+		Name:            name,
+		Concurrency:     cfg.WorkerConcurrency,
+		ProviderTimeout: cfg.ProviderTimeout,
+		Repo:            job.NewRepository(pool),
+		Queue:           queue.New(rdb),
+		// No client-level timeout: each call gets its own deadline from ctx.
+		Providers: []provider.Provider{provider.NewMock(cfg.MockLLMURL, &http.Client{})},
+		Logger:    logger,
+	})
+	return w.Run(ctx)
+}
