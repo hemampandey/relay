@@ -1,0 +1,84 @@
+//go:build integration
+
+package integration
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/queue"
+)
+
+// TestJobSucceedsEndToEnd proves the Phase 1 core path:
+// POST /v1/jobs -> Postgres + Redis -> worker -> mock LLM -> succeeded.
+func TestJobSucceedsEndToEnd(t *testing.T) {
+	s := newStack(t)
+
+	// 1. Submit a job through the real HTTP API.
+	body := `{"type":"llm.completion","provider":"mock",
+	          "payload":{"model":"small","prompt":"Generate 5 MCQs about photosynthesis"}}`
+	code, respBody := s.do(t, http.MethodPost, "/v1/jobs", testAPIKey, body)
+	require.Equal(t, http.StatusAccepted, code, string(respBody))
+
+	var submitted struct {
+		ID    string    `json:"id"`
+		State job.State `json:"state"`
+	}
+	require.NoError(t, json.Unmarshal(respBody, &submitted))
+	require.Equal(t, job.StateQueued, submitted.State)
+
+	// 2. Wait for the worker to finish it. Eventually re-checks the
+	// condition every 100ms and fails if it isn't true within 10s.
+	require.Eventually(t, func() bool {
+		j, err := s.repo.Get(t.Context(), submitted.ID)
+		return err == nil && j.State == job.StateSucceeded
+	}, 10*time.Second, 100*time.Millisecond, "job never reached succeeded")
+
+	// 3. Check everything the worker recorded.
+	j, err := s.repo.Get(t.Context(), submitted.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, j.Attempt)
+	require.Equal(t, 42, j.TokensOut)
+	require.Positive(t, j.TokensIn)
+	require.Contains(t, string(j.Result), "mock small completion")
+	require.Nil(t, j.LastError)
+	require.NotNil(t, j.StartedAt)
+	require.NotNil(t, j.FinishedAt)
+
+	// 4. The message was acknowledged: nothing is left pending in Redis.
+	pending, err := s.rdb.XPending(t.Context(), queue.StreamName(job.PriorityNormal), queue.GroupName).Result()
+	require.NoError(t, err)
+	require.Zero(t, pending.Count)
+
+	// 5. The API returns the finished job to its owner...
+	code, _ = s.do(t, http.MethodGet, "/v1/jobs/"+submitted.ID, testAPIKey, "")
+	require.Equal(t, http.StatusOK, code)
+
+	// ...but pretends it doesn't exist for any other client.
+	code, _ = s.do(t, http.MethodGet, "/v1/jobs/"+submitted.ID, "other-secret", "")
+	require.Equal(t, http.StatusNotFound, code)
+}
+
+// do sends one request to the API and returns the status code and body.
+func (s *stack) do(t *testing.T, method, path, apiKey, body string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, s.apiURL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("X-API-Key", apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, respBody
+}

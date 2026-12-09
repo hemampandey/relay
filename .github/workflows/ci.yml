@@ -32,3 +32,13 @@ jobs:
           go-version-file: go.mod
       - name: Unit tests (race detector on)
         run: go test -race -count=1 ./...
+
+  integration:
+    runs-on: ubuntu-latest # has Docker, which testcontainers needs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Integration tests (real Postgres + Redis)
+        run: go test -race -count=1 -tags=integration ./integration/...

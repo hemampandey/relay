@@ -1,5 +1,10 @@
 version: "2"
 
+run:
+  # Also lint the integration tests, which hide behind a build tag.
+  build-tags:
+    - integration
+
 linters:
   # "standard" = errcheck, govet, ineffassign, staticcheck, unused.
   default: standard
