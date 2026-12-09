@@ -1,0 +1,15 @@
+# Build output
+/bin/
+*.test
+*.out
+coverage.*
+
+# Local secrets and settings — never commit
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
