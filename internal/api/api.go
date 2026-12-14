@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -17,8 +18,12 @@ import (
 	"github.com/hemampandey/relay/internal/queue"
 )
 
-// maxBodyBytes caps request bodies so one client can't exhaust memory.
-const maxBodyBytes = 1 << 20 // 1 MiB
+const (
+	// maxBodyBytes caps request bodies so one client can't exhaust memory.
+	maxBodyBytes = 1 << 20 // 1 MiB
+	// dlqPageSize is how many dead jobs GET /v1/dlq returns at most.
+	dlqPageSize = 100
+)
 
 // pinger is a one-method interface for readiness checks. Both *pgxpool.Pool
 // and *queue.Queue already have a Ping(ctx) error method, so both satisfy
@@ -68,6 +73,9 @@ func (s *Server) Routes() http.Handler {
 		r.Use(s.requireAPIKey)
 		r.Post("/jobs", s.handleSubmit)
 		r.Get("/jobs/{id}", s.handleGet)
+		r.Post("/jobs/{id}/cancel", s.handleCancel)
+		r.Get("/dlq", s.handleListDLQ)
+		r.Post("/dlq/{id}/retry", s.handleRetryDLQ)
 	})
 	return r
 }
@@ -114,7 +122,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nj, err := validateSubmit(req)
+	nj, err := validateSubmit(req, time.Now())
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -129,16 +137,21 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Known gap (dual write): the job is saved in Postgres, but if Redis is
-	// down this XADD fails and the job stays "queued" with no stream
-	// message, so no worker will ever see it. Phase 3 adds a sweeper that
-	// re-enqueues jobs stuck in "queued" for too long.
-	if err := s.queue.Enqueue(r.Context(), j.ID, j.Priority); err != nil {
+	// down this write fails and the job has no stream message or delayed
+	// entry, so nothing will ever pick it up. Phase 3 adds a sweeper that
+	// re-enqueues jobs stuck waiting for too long.
+	if j.State == job.StateScheduled {
+		err = s.queue.ScheduleAt(r.Context(), j.ID, *j.RunAt)
+	} else {
+		err = s.queue.Enqueue(r.Context(), j.ID, j.Priority)
+	}
+	if err != nil {
 		s.logger.Error("enqueue job failed", "job_id", j.ID, "error", err)
 		writeError(w, http.StatusServiceUnavailable, "job saved but could not be queued")
 		return
 	}
 
-	s.logger.Info("job submitted", "job_id", j.ID, "api_key_id", j.APIKeyID, "priority", j.Priority)
+	s.logger.Info("job submitted", "job_id", j.ID, "api_key_id", j.APIKeyID, "priority", j.Priority, "state", j.State)
 	w.Header().Set("Location", "/v1/jobs/"+j.ID)
 	// 202 Accepted: "I've taken your request, the work happens later."
 	writeJSON(w, http.StatusAccepted, toResponse(j))
@@ -146,26 +159,111 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 
 // handleGet implements GET /v1/jobs/{id}.
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
+	j, ok := s.loadOwnJob(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, toResponse(j))
+}
+
+// handleCancel implements POST /v1/jobs/{id}/cancel.
+func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
+	j, ok := s.loadOwnJob(w, r)
+	if !ok {
+		return
+	}
+	// First check: a clear message for the common case.
+	if !job.CanTransition(j.State, job.StateCancelled) {
+		writeError(w, http.StatusConflict, fmt.Sprintf("job is %s and can no longer be cancelled", j.State))
+		return
+	}
+
+	// Second check, inside the UPDATE itself: a worker might have started
+	// the job in the moment since we loaded it.
+	cancelled, err := s.repo.Cancel(r.Context(), j.ID)
+	if errors.Is(err, job.ErrNotClaimable) {
+		writeError(w, http.StatusConflict, "job started before it could be cancelled")
+		return
+	}
+	if err != nil {
+		s.logger.Error("cancel job failed", "job_id", j.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "could not cancel job")
+		return
+	}
+	// Any stream message or delayed-set entry for this job is left in
+	// place: the worker or scheduler will see "cancelled" and skip it.
+	s.logger.Info("job cancelled", "job_id", j.ID)
+	writeJSON(w, http.StatusOK, toResponse(cancelled))
+}
+
+// handleListDLQ implements GET /v1/dlq: the caller's dead jobs, newest first.
+func (s *Server) handleListDLQ(w http.ResponseWriter, r *http.Request) {
+	jobs, err := s.repo.ListDead(r.Context(), apiKeyIDFrom(r.Context()), dlqPageSize)
+	if err != nil {
+		s.logger.Error("list dead jobs failed", "error", err)
+		writeError(w, http.StatusInternalServerError, "could not list dead jobs")
+		return
+	}
+	out := make([]jobResponse, 0, len(jobs)) // non-nil, so it encodes as [] not null
+	for _, j := range jobs {
+		out = append(out, toResponse(j))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": out})
+}
+
+// handleRetryDLQ implements POST /v1/dlq/{id}/retry.
+func (s *Server) handleRetryDLQ(w http.ResponseWriter, r *http.Request) {
+	j, ok := s.loadOwnJob(w, r)
+	if !ok {
+		return
+	}
+	if j.State != job.StateDead {
+		writeError(w, http.StatusConflict, fmt.Sprintf("job is %s; only dead jobs can be retried", j.State))
+		return
+	}
+
+	requeued, err := s.repo.RequeueDead(r.Context(), j.ID)
+	if errors.Is(err, job.ErrNotClaimable) {
+		writeError(w, http.StatusConflict, "job is no longer dead")
+		return
+	}
+	if err != nil {
+		s.logger.Error("requeue dead job failed", "job_id", j.ID, "error", err)
+		writeError(w, http.StatusInternalServerError, "could not retry job")
+		return
+	}
+	if err := s.queue.Enqueue(r.Context(), requeued.ID, requeued.Priority); err != nil {
+		s.logger.Error("enqueue retried job failed", "job_id", j.ID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "job requeued but could not be queued")
+		return
+	}
+	s.logger.Info("dead job retried", "job_id", j.ID, "max_attempts", requeued.MaxAttempts)
+	writeJSON(w, http.StatusAccepted, toResponse(requeued))
+}
+
+// loadOwnJob loads the job named in the URL and checks the caller owns it.
+// On failure it has already written the error response and returns false.
+func (s *Server) loadOwnJob(w http.ResponseWriter, r *http.Request) (job.Job, bool) {
 	id := chi.URLParam(r, "id")
 
 	j, err := s.repo.Get(r.Context(), id)
 	if errors.Is(err, job.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "job not found")
-		return
+		return job.Job{}, false
 	}
 	if err != nil {
 		s.logger.Error("get job failed", "job_id", id, "error", err)
 		writeError(w, http.StatusInternalServerError, "could not load job")
-		return
+		return job.Job{}, false
 	}
 
 	// Clients may only see their own jobs. Answer 404, not 403, so a
 	// caller can't even learn that another client's job ID exists.
 	if j.APIKeyID != apiKeyIDFrom(r.Context()) {
 		writeError(w, http.StatusNotFound, "job not found")
-		return
+		return job.Job{}, false
 	}
-	writeJSON(w, http.StatusOK, toResponse(j))
+	return j, true
 }
 
 // writeJSON sends v as a JSON response with the given status code.

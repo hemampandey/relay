@@ -13,6 +13,7 @@ import (
 const (
 	defaultMaxAttempts = 5
 	maxPromptChars     = 100_000
+	maxRunAtAhead      = 30 * 24 * time.Hour // run_at may be at most 30 days away
 )
 
 // knownProviders lists the providers a job may name. Phase 4 adds "openai".
@@ -30,8 +31,9 @@ type submitRequest struct {
 }
 
 // validateSubmit checks a submit request and converts it into a job.NewJob.
-// It is a pure function (no database, no HTTP), so it is easy to unit-test.
-func validateSubmit(req submitRequest) (job.NewJob, error) {
+// It is a pure function (no database, no HTTP, and the current time is
+// passed in rather than read from the clock), so it is easy to unit-test.
+func validateSubmit(req submitRequest, now time.Time) (job.NewJob, error) {
 	if req.Type != job.TypeLLMCompletion {
 		return job.NewJob{}, fmt.Errorf("type must be %q", job.TypeLLMCompletion)
 	}
@@ -58,8 +60,16 @@ func validateSubmit(req submitRequest) (job.NewJob, error) {
 		return job.NewJob{}, errors.New("max_attempts must be between 1 and 20")
 	}
 
+	// A run_at in the future makes this a delayed job. One in the past (or
+	// none) means "as soon as possible".
+	state := job.StateQueued
 	if req.RunAt != nil {
-		return job.NewJob{}, errors.New("run_at is not supported yet")
+		if req.RunAt.After(now.Add(maxRunAtAhead)) {
+			return job.NewJob{}, errors.New("run_at must be within 30 days")
+		}
+		if req.RunAt.After(now) {
+			state = job.StateScheduled
+		}
 	}
 
 	payload, err := validatePayload(req.Payload)
@@ -73,6 +83,8 @@ func validateSubmit(req submitRequest) (job.NewJob, error) {
 		Payload:     payload,
 		Priority:    priority,
 		MaxAttempts: maxAttempts,
+		State:       state,
+		RunAt:       req.RunAt,
 	}, nil
 }
 

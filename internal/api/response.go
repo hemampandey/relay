@@ -26,6 +26,7 @@ type jobResponse struct {
 	TokensIn    int             `json:"tokens_in"`
 	TokensOut   int             `json:"tokens_out"`
 	CostUSD     float64         `json:"cost_usd"`
+	RunAt       *time.Time      `json:"run_at,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 	StartedAt   *time.Time      `json:"started_at,omitempty"`
 	FinishedAt  *time.Time      `json:"finished_at,omitempty"`
@@ -46,6 +47,7 @@ func toResponse(j job.Job) jobResponse {
 		TokensIn:    j.TokensIn,
 		TokensOut:   j.TokensOut,
 		CostUSD:     j.CostUSD,
+		RunAt:       j.RunAt,
 		CreatedAt:   j.CreatedAt,
 		StartedAt:   j.StartedAt,
 		FinishedAt:  j.FinishedAt,
