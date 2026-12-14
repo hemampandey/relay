@@ -2,9 +2,14 @@
 //
 // Settings (environment variables):
 //
-//	MOCK_ADDR        listen address        (default ":9000")
-//	MOCK_LATENCY     time per request      (default "200ms")
-//	MOCK_TOKENS_OUT  output tokens to report (default 150)
+//	MOCK_ADDR            listen address                       (default ":9000")
+//	MOCK_LATENCY         average time per request             (default "200ms")
+//	MOCK_LATENCY_JITTER  standard deviation of the latency    (default "0s")
+//	MOCK_TOKENS_OUT      output tokens to report              (default 150)
+//	MOCK_ERROR_RATE      fraction of requests that get a 500  (default 0)
+//	MOCK_429_RATE        fraction of requests that get a 429  (default 0)
+//	MOCK_RETRY_AFTER     Retry-After sent with each 429       (default "1s")
+//	MOCK_TIMEOUT_RATE    fraction of requests that hang       (default 0)
 package main
 
 import (
@@ -29,18 +34,29 @@ func main() {
 func run() error {
 	addr := envOr("MOCK_ADDR", ":9000")
 
-	latency, err := time.ParseDuration(envOr("MOCK_LATENCY", "200ms"))
-	if err != nil {
-		return fmt.Errorf("parse MOCK_LATENCY: %w", err)
+	// Collect every parse error instead of stopping at the first one.
+	// errors.Join combines them into a single error (nil if all are nil).
+	var errs []error
+	cfg := mockllm.Config{
+		Latency:       duration("MOCK_LATENCY", "200ms", &errs),
+		LatencyJitter: duration("MOCK_LATENCY_JITTER", "0s", &errs),
+		TokensOut:     integer("MOCK_TOKENS_OUT", "150", &errs),
+		ErrorRate:     rate("MOCK_ERROR_RATE", &errs),
+		RateLimitRate: rate("MOCK_429_RATE", &errs),
+		RetryAfter:    duration("MOCK_RETRY_AFTER", "1s", &errs),
+		TimeoutRate:   rate("MOCK_TIMEOUT_RATE", &errs),
 	}
-	tokensOut, err := strconv.Atoi(envOr("MOCK_TOKENS_OUT", "150"))
-	if err != nil {
-		return fmt.Errorf("parse MOCK_TOKENS_OUT: %w", err)
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	if cfg.ErrorRate+cfg.RateLimitRate+cfg.TimeoutRate > 1 {
+		return errors.New("MOCK_ERROR_RATE + MOCK_429_RATE + MOCK_TIMEOUT_RATE must not exceed 1")
 	}
 
-	cfg := mockllm.Config{Latency: latency, TokensOut: tokensOut}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	logger.Info("mockllm listening", "addr", addr, "latency", cfg.Latency.String(), "tokens_out", cfg.TokensOut)
+	logger.Info("mockllm listening", "addr", addr,
+		"latency", cfg.Latency.String(), "latency_jitter", cfg.LatencyJitter.String(),
+		"error_rate", cfg.ErrorRate, "rate_limit_rate", cfg.RateLimitRate, "timeout_rate", cfg.TimeoutRate)
 
 	srv := &http.Server{Addr: addr, Handler: mockllm.NewHandler(cfg), ReadHeaderTimeout: 5 * time.Second}
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -54,4 +70,31 @@ func envOr(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// The helpers below take a pointer to the error slice (*[]error) so they can
+// append to the caller's slice; a plain []error would be a copy.
+
+func duration(key, def string, errs *[]error) time.Duration {
+	d, err := time.ParseDuration(envOr(key, def))
+	if err != nil || d < 0 {
+		*errs = append(*errs, fmt.Errorf("%s must be a duration like 200ms", key))
+	}
+	return d
+}
+
+func integer(key, def string, errs *[]error) int {
+	n, err := strconv.Atoi(envOr(key, def))
+	if err != nil || n < 0 {
+		*errs = append(*errs, fmt.Errorf("%s must be a non-negative integer", key))
+	}
+	return n
+}
+
+func rate(key string, errs *[]error) float64 {
+	f, err := strconv.ParseFloat(envOr(key, "0"), 64)
+	if err != nil || f < 0 || f > 1 {
+		*errs = append(*errs, fmt.Errorf("%s must be between 0 and 1", key))
+	}
+	return f
 }

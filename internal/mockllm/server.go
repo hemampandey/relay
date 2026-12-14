@@ -1,14 +1,17 @@
 // Package mockllm is a fake LLM HTTP server used for all testing, so tests
 // never spend money or depend on a real provider.
 //
-// Phase 1: fixed latency and token counts. Phase 2 adds configurable error,
-// 429 and timeout rates; Phase 7 adds a log of every request ID received.
+// It can be told to misbehave on purpose: slow responses, server errors,
+// rate limits (429) and requests that hang, each at a configurable rate.
+// Phase 7 adds a log of every request ID received.
 package mockllm
 
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -26,11 +29,21 @@ type Response struct {
 	TokensOut int    `json:"tokens_out"`
 }
 
-// Config controls how the mock behaves.
+// Config controls how the mock behaves. Rates are probabilities from 0 to 1;
+// e.g. ErrorRate 0.05 means about 5% of requests get an HTTP 500.
 type Config struct {
-	Latency   time.Duration // how long each request takes
-	TokensOut int           // output tokens reported per response
+	Latency       time.Duration // average time per request
+	LatencyJitter time.Duration // standard deviation around Latency
+	TokensOut     int           // output tokens reported per response
+
+	ErrorRate     float64       // chance of HTTP 500
+	RateLimitRate float64       // chance of HTTP 429
+	RetryAfter    time.Duration // Retry-After sent with each 429 (0 = header omitted)
+	TimeoutRate   float64       // chance the request hangs until the client gives up
 }
+
+// maxHang bounds a simulated timeout, in case a client has no deadline.
+const maxHang = 5 * time.Minute
 
 // NewHandler returns the mock's HTTP handler.
 func NewHandler(cfg Config) http.Handler {
@@ -42,12 +55,26 @@ func NewHandler(cfg Config) http.Handler {
 			return
 		}
 
+		// Pick this request's fate with one random roll, so the rates are
+		// mutually exclusive: e.g. 5% errors + 2% 429s = 7% failures.
+		roll := rand.Float64() //nolint:gosec // G404: simulated failures, not security
+		switch {
+		case roll < cfg.TimeoutRate:
+			wait(r, maxHang) // hang; the client's own timeout fires first
+			return
+		case roll < cfg.TimeoutRate+cfg.RateLimitRate:
+			if cfg.RetryAfter > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(int(cfg.RetryAfter.Seconds())))
+			}
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		case roll < cfg.TimeoutRate+cfg.RateLimitRate+cfg.ErrorRate:
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+
 		// Simulate a slow LLM, but stop early if the caller gives up.
-		// select waits on several channels and runs whichever is ready first:
-		// either the timer fires, or the request's context is cancelled.
-		select {
-		case <-time.After(cfg.Latency):
-		case <-r.Context().Done():
+		if !wait(r, latency(cfg)) {
 			return
 		}
 
@@ -63,6 +90,28 @@ func NewHandler(cfg Config) http.Handler {
 		_, _ = w.Write([]byte("ok"))
 	})
 	return mux
+}
+
+// wait sleeps for d and returns true, or returns false early if the client
+// disconnects. select waits on several channels and runs whichever is ready
+// first: the timer firing, or the request's context being cancelled.
+func wait(r *http.Request, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
+// latency draws from a normal ("bell curve") distribution around
+// cfg.Latency, so most requests take about the average and a few are much
+// slower, like a real LLM. Negative draws are clamped to zero.
+func latency(cfg Config) time.Duration {
+	d := cfg.Latency + time.Duration(rand.NormFloat64()*float64(cfg.LatencyJitter)) //nolint:gosec // G404: simulated latency, not security
+	return max(d, 0)
 }
 
 // estimateTokens uses the rough rule of thumb that one token is about four
