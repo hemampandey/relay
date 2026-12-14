@@ -38,6 +38,12 @@ type Config struct {
 	WorkerConcurrency int
 	// ProviderTimeout is the longest a single LLM call may take.
 	ProviderTimeout time.Duration
+	// RetryBase and RetryCap shape the exponential backoff between attempts.
+	RetryBase time.Duration
+	RetryCap  time.Duration
+
+	// SchedulerInterval is how often the scheduler looks for due jobs.
+	SchedulerInterval time.Duration
 }
 
 // APIKey pairs a public client identifier with its secret key. Only the ID
@@ -90,11 +96,28 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	cfg.WorkerConcurrency = concurrency
 
-	timeout, err := time.ParseDuration(getOr(lookup, "RELAY_PROVIDER_TIMEOUT", "90s"))
-	if err != nil || timeout <= 0 {
-		return Config{}, fmt.Errorf("RELAY_PROVIDER_TIMEOUT must be a positive duration like 90s")
+	// A table of the duration settings: each entry says which variable to
+	// read, its default, and which Config field receives the value.
+	durations := []struct {
+		key  string
+		def  string
+		dest *time.Duration // a pointer, so the loop can write into cfg
+	}{
+		{"RELAY_PROVIDER_TIMEOUT", "90s", &cfg.ProviderTimeout},
+		{"RELAY_RETRY_BASE", "1s", &cfg.RetryBase},
+		{"RELAY_RETRY_CAP", "5m", &cfg.RetryCap},
+		{"RELAY_SCHEDULER_INTERVAL", "500ms", &cfg.SchedulerInterval},
 	}
-	cfg.ProviderTimeout = timeout
+	for _, d := range durations {
+		v, err := time.ParseDuration(getOr(lookup, d.key, d.def))
+		if err != nil || v <= 0 {
+			return Config{}, fmt.Errorf("%s must be a positive duration like %s", d.key, d.def)
+		}
+		*d.dest = v // write through the pointer into cfg's field
+	}
+	if cfg.RetryCap < cfg.RetryBase {
+		return Config{}, errors.New("RELAY_RETRY_CAP must not be smaller than RELAY_RETRY_BASE")
+	}
 
 	return cfg, nil
 }

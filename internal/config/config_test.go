@@ -41,6 +41,9 @@ func TestLoad(t *testing.T) {
 				MockLLMURL:        "http://localhost:9000",
 				WorkerConcurrency: 4,
 				ProviderTimeout:   90 * time.Second,
+				RetryBase:         time.Second,
+				RetryCap:          5 * time.Minute,
+				SchedulerInterval: 500 * time.Millisecond,
 			},
 		},
 		{
@@ -55,6 +58,9 @@ func TestLoad(t *testing.T) {
 				"RELAY_WORKER_NAME":        "worker-a",
 				"RELAY_WORKER_CONCURRENCY": "8",
 				"RELAY_PROVIDER_TIMEOUT":   "30s",
+				"RELAY_RETRY_BASE":         "2s",
+				"RELAY_RETRY_CAP":          "1m",
+				"RELAY_SCHEDULER_INTERVAL": "1s",
 			},
 			want: Config{
 				HTTPAddr:          ":9090",
@@ -66,6 +72,9 @@ func TestLoad(t *testing.T) {
 				WorkerName:        "worker-a",
 				WorkerConcurrency: 8,
 				ProviderTimeout:   30 * time.Second,
+				RetryBase:         2 * time.Second,
+				RetryCap:          time.Minute,
+				SchedulerInterval: time.Second,
 			},
 		},
 		{
@@ -106,6 +115,15 @@ func TestLoad(t *testing.T) {
 				"RELAY_WORKER_CONCURRENCY": "0",
 			},
 			wantErr: "RELAY_WORKER_CONCURRENCY",
+		},
+		{
+			name: "retry cap below base",
+			env: map[string]string{
+				"RELAY_DATABASE_URL": dbURL,
+				"RELAY_RETRY_BASE":   "10s",
+				"RELAY_RETRY_CAP":    "1s",
+			},
+			wantErr: "RELAY_RETRY_CAP",
 		},
 	}
 

@@ -17,6 +17,7 @@ import (
 	"github.com/hemampandey/relay/internal/job"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/retry"
 	"github.com/hemampandey/relay/internal/worker"
 )
 
@@ -63,6 +64,7 @@ func run() error {
 		Name:            name,
 		Concurrency:     cfg.WorkerConcurrency,
 		ProviderTimeout: cfg.ProviderTimeout,
+		Retry:           retry.Policy{Base: cfg.RetryBase, Cap: cfg.RetryCap},
 		Repo:            job.NewRepository(pool),
 		Queue:           queue.New(rdb),
 		// No client-level timeout: each call gets its own deadline from ctx.

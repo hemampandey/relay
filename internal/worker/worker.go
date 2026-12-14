@@ -13,6 +13,7 @@ import (
 	"github.com/hemampandey/relay/internal/job"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/retry"
 )
 
 // readBlock is how long one XREADGROUP call waits for a message before
@@ -25,6 +26,7 @@ type Worker struct {
 	name            string
 	concurrency     int
 	providerTimeout time.Duration
+	retry           retry.Policy
 	repo            *job.Repository
 	queue           *queue.Queue
 	providers       map[string]provider.Provider
@@ -36,6 +38,7 @@ type Config struct {
 	Name            string // unique consumer name in the Redis group
 	Concurrency     int    // jobs this process runs at the same time
 	ProviderTimeout time.Duration
+	Retry           retry.Policy // backoff between attempts
 	Repo            *job.Repository
 	Queue           *queue.Queue
 	Providers       []provider.Provider
@@ -52,6 +55,7 @@ func New(cfg Config) *Worker {
 		name:            cfg.Name,
 		concurrency:     cfg.Concurrency,
 		providerTimeout: cfg.ProviderTimeout,
+		retry:           cfg.Retry,
 		repo:            cfg.Repo,
 		queue:           cfg.Queue,
 		providers:       providers,
@@ -141,13 +145,11 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 		return
 	}
 
-	if runErr != nil {
-		// Phase 2 will retry retryable errors. For now every failure is final.
-		log.Warn("job failed", "error", runErr)
-		err = w.repo.MarkDead(ctx, j.ID, j.Attempt, runErr.Error())
-	} else {
+	if runErr == nil {
 		result, _ := json.Marshal(job.CompletionResult{Text: resp.Text})
 		err = w.repo.MarkSucceeded(ctx, j.ID, j.Attempt, result, resp.TokensIn, resp.TokensOut)
+	} else {
+		err = w.fail(ctx, j, runErr, log)
 	}
 
 	switch {
@@ -160,22 +162,59 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 		// is what keeps the job from being lost.
 		log.Error("save job outcome failed", "error", err)
 		return
-	default:
-		log.Info("job finished", "succeeded", runErr == nil)
+	case runErr == nil:
+		log.Info("job succeeded")
 	}
 	w.ack(ctx, m, log)
 }
 
+// fail decides what happens after a failed attempt: retry later, or give
+// up and dead-letter the job.
+func (w *Worker) fail(ctx context.Context, j job.Job, runErr error, log *slog.Logger) error {
+	d := retry.Classify(runErr)
+	log = log.With("error", runErr, "reason", d.Reason)
+
+	if d.Retryable && j.Attempt < j.MaxAttempts {
+		delay := w.retry.Delay(j.Attempt, d.RetryAfter)
+		runAt := time.Now().Add(delay)
+		log.Warn("attempt failed; will retry", "retry_in", delay.String())
+
+		// Order matters. Add to the delayed set FIRST, then update Postgres.
+		// If we crash in between, the job is still "running" with its
+		// message unacknowledged, so it gets reclaimed (Phase 3). The
+		// scheduler finds a delayed-set entry for a job that isn't
+		// "retrying" and simply drops it. The opposite order could leave a
+		// job "retrying" in Postgres with nothing that will ever re-queue it.
+		if err := w.queue.ScheduleAt(ctx, j.ID, runAt); err != nil {
+			return err
+		}
+		return w.repo.MarkRetrying(ctx, j.ID, j.Attempt, runErr.Error(), runAt)
+	}
+
+	log.Warn("job failed permanently; moving to dead-letter queue", "retryable", d.Retryable)
+	if err := w.repo.MarkDead(ctx, j.ID, j.Attempt, runErr.Error()); err != nil {
+		return err
+	}
+	// Postgres already says "dead", which is what GET /v1/dlq reads, so a
+	// failure to write the DLQ stream is logged rather than treated as fatal.
+	if err := w.queue.DeadLetter(ctx, j.ID, d.Reason); err != nil {
+		log.Error("write to dead-letter stream failed", "error", err)
+	}
+	return nil
+}
+
 // run calls the job's provider with a per-call timeout.
 func (w *Worker) run(ctx context.Context, j job.Job) (provider.CompletionResponse, error) {
+	// These two failures can never fix themselves, so they are marked
+	// Permanent: retrying would only waste attempts.
 	p, ok := w.providers[j.Provider]
 	if !ok {
-		return provider.CompletionResponse{}, fmt.Errorf("no provider named %q", j.Provider)
+		return provider.CompletionResponse{}, retry.Permanent(fmt.Errorf("no provider named %q", j.Provider))
 	}
 
 	var payload job.CompletionPayload
 	if err := json.Unmarshal(j.Payload, &payload); err != nil {
-		return provider.CompletionResponse{}, fmt.Errorf("decode payload: %w", err)
+		return provider.CompletionResponse{}, retry.Permanent(fmt.Errorf("decode payload: %w", err))
 	}
 
 	// The child context is cancelled after providerTimeout OR when ctx is
