@@ -4,6 +4,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"time"
 )
 
 // Provider is anything that can run a completion.
@@ -40,6 +41,9 @@ type StatusError struct {
 	Provider   string
 	StatusCode int
 	Body       string
+	// RetryAfter is the provider's Retry-After header (usually sent with
+	// 429), or 0 if absent.
+	RetryAfter time.Duration
 }
 
 // Error makes StatusError satisfy Go's built-in error interface, which has
