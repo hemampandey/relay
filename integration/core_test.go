@@ -19,7 +19,7 @@ import (
 // TestJobSucceedsEndToEnd proves the Phase 1 core path:
 // POST /v1/jobs -> Postgres + Redis -> worker -> mock LLM -> succeeded.
 func TestJobSucceedsEndToEnd(t *testing.T) {
-	s := newStack(t)
+	s := newStack(t, nil)
 
 	// 1. Submit a job through the real HTTP API.
 	body := `{"type":"llm.completion","provider":"mock",

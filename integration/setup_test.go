@@ -30,6 +30,8 @@ import (
 	"github.com/hemampandey/relay/internal/mockllm"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/retry"
+	"github.com/hemampandey/relay/internal/scheduler"
 	"github.com/hemampandey/relay/internal/worker"
 )
 
@@ -44,9 +46,12 @@ type stack struct {
 }
 
 // newStack starts Postgres and Redis containers, applies migrations, and
-// runs the API, the mock LLM and one worker in-process. Everything is torn
+// runs the API, one worker and the scheduler in-process. Everything is torn
 // down automatically when the test ends (t.Cleanup).
-func newStack(t *testing.T) *stack {
+//
+// prov is the LLM provider the worker uses. Pass nil for the real mock LLM
+// server, or a fake (see fakeProvider) to script failures exactly.
+func newStack(t *testing.T, prov provider.Provider) *stack {
 	t.Helper() // failures are reported at the caller's line, not in here
 	ctx := t.Context()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -83,9 +88,12 @@ func newStack(t *testing.T) *stack {
 	repo := job.NewRepository(pool)
 	q := queue.New(rdb)
 
-	// --- Mock LLM and API, each on a random local port ---
-	mock := httptest.NewServer(mockllm.NewHandler(mockllm.Config{Latency: 50 * time.Millisecond, TokensOut: 42}))
-	t.Cleanup(mock.Close)
+	// --- LLM provider and API, each on a random local port ---
+	if prov == nil {
+		mock := httptest.NewServer(mockllm.NewHandler(mockllm.Config{Latency: 50 * time.Millisecond, TokensOut: 42}))
+		t.Cleanup(mock.Close)
+		prov = provider.NewMock(mock.URL, &http.Client{})
+	}
 
 	apiSrv := httptest.NewServer(api.New(api.Deps{
 		Repo:   repo,
@@ -101,24 +109,35 @@ func newStack(t *testing.T) *stack {
 		Name:            "test-worker",
 		Concurrency:     2,
 		ProviderTimeout: 5 * time.Second,
-		Repo:            repo,
-		Queue:           q,
-		Providers:       []provider.Provider{provider.NewMock(mock.URL, &http.Client{})},
-		Logger:          logger,
+		// Tiny delays so retry tests finish in milliseconds, not minutes.
+		Retry:     retry.Policy{Base: 10 * time.Millisecond, Cap: 50 * time.Millisecond},
+		Repo:      repo,
+		Queue:     q,
+		Providers: []provider.Provider{prov},
+		Logger:    logger,
 	})
+	sched := scheduler.New(repo, q, 20*time.Millisecond, logger)
 
-	workerCtx, cancel := context.WithCancel(ctx)
-	// A channel is a typed pipe between goroutines. The worker goroutine
-	// sends Run's result into `done`; cleanup receives from it, which
-	// blocks until the worker has really stopped.
+	runInBackground(t, ctx, w.Run)
+	runInBackground(t, ctx, sched.Run)
+
+	return &stack{pool: pool, rdb: rdb, repo: repo, apiURL: apiSrv.URL}
+}
+
+// runInBackground starts run in its own goroutine and, when the test ends,
+// cancels it and waits for it to return.
+func runInBackground(t *testing.T, ctx context.Context, run func(context.Context) error) {
+	t.Helper()
+	runCtx, cancel := context.WithCancel(ctx)
+	// A channel is a typed pipe between goroutines. The background
+	// goroutine sends run's result into `done`; cleanup receives from it,
+	// which blocks until the goroutine has really stopped.
 	done := make(chan error, 1)
-	go func() { done <- w.Run(workerCtx) }()
+	go func() { done <- run(runCtx) }()
 	t.Cleanup(func() {
 		cancel()
 		require.NoError(t, <-done)
 	})
-
-	return &stack{pool: pool, rdb: rdb, repo: repo, apiURL: apiSrv.URL}
 }
 
 // applyMigrations runs every *.up.sql file in ../migrations in name order,
