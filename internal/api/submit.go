@@ -52,11 +52,11 @@ func validateSubmit(req submitRequest) (job.NewJob, error) {
 	if maxAttempts == 0 {
 		maxAttempts = defaultMaxAttempts
 	}
-	// TODO(me): reject max_attempts outside the range 1..20 with the error
-	// "max_attempts must be between 1 and 20". Then add two cases to the
-	// table in submit_test.go: one with -1 and one with 21.
-	// Hint: this is a single `if` with `||`, just like the RELAY_DATABASE_URL
-	// check in internal/config/config.go.
+	// Reject, don't silently correct: a client asking for 50 attempts must
+	// learn it won't get them, rather than quietly receiving 5.
+	if maxAttempts < 1 || maxAttempts > 20 {
+		return job.NewJob{}, errors.New("max_attempts must be between 1 and 20")
+	}
 
 	if req.RunAt != nil {
 		return job.NewJob{}, errors.New("run_at is not supported yet")

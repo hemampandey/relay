@@ -41,7 +41,8 @@ func TestValidateSubmit(t *testing.T) {
 		{name: "unknown payload field", modify: func(r *submitRequest) {
 			r.Payload = json.RawMessage(`{"model":"small","prompt":"hi","temp":1}`)
 		}, wantErr: "unknown field"},
-		// TODO(me): add the two max_attempts cases described in submit.go.
+		{name: "max_attempts too low", modify: func(r *submitRequest) { r.MaxAttempts = -1 }, wantErr: "max_attempts must be between 1 and 20"},
+		{name: "max_attempts too high", modify: func(r *submitRequest) { r.MaxAttempts = 21 }, wantErr: "max_attempts must be between 1 and 20"},
 	}
 
 	for _, tc := range tests {
