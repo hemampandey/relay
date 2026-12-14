@@ -7,12 +7,16 @@
 // XAUTOCLAIM to give such messages to another worker.
 //
 // Messages carry only the job ID. Postgres holds everything else.
+//
+// The package also manages the delayed set (jobs waiting for a retry or a
+// run_at time) and the dead-letter stream.
 package queue
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +27,23 @@ import (
 
 // GroupName is the consumer group every worker joins.
 const GroupName = "workers"
+
+const (
+	// DelayedKey is a sorted set of job IDs waiting for their run_at time.
+	// A sorted set keeps members ordered by a numeric score; the score here
+	// is the due time in Unix milliseconds, so "everything due by now" is
+	// one range query.
+	DelayedKey = "relay:delayed"
+
+	// DLQStream records every job that was dead-lettered. Postgres stays the
+	// source of truth (GET /v1/dlq reads from Postgres); the stream gives
+	// operators and tools a live feed of failures to watch or consume.
+	DLQStream = "relay:dlq"
+
+	// dlqMaxLen bounds the DLQ stream so it can't grow forever. Old entries
+	// are trimmed; the jobs themselves remain in Postgres.
+	dlqMaxLen = 10_000
+)
 
 // streams lists every job stream, high priority first.
 var streams = []string{StreamName(job.PriorityHigh), StreamName(job.PriorityNormal)}
@@ -122,6 +143,55 @@ func (q *Queue) Read(ctx context.Context, consumer string, count int64, block ti
 func (q *Queue) Ack(ctx context.Context, m Message) error {
 	if err := q.rdb.XAck(ctx, m.Stream, GroupName, m.ID).Err(); err != nil {
 		return fmt.Errorf("ack message %s: %w", m.ID, err)
+	}
+	return nil
+}
+
+// ScheduleAt adds a job to the delayed set, due at the given time (ZADD).
+// Adding the same job again just updates its due time.
+func (q *Queue) ScheduleAt(ctx context.Context, jobID string, at time.Time) error {
+	err := q.rdb.ZAdd(ctx, DelayedKey, redis.Z{Score: float64(at.UnixMilli()), Member: jobID}).Err()
+	if err != nil {
+		return fmt.Errorf("schedule job %s: %w", jobID, err)
+	}
+	return nil
+}
+
+// Due returns up to `limit` job IDs whose due time is at or before now
+// (ZRANGE ... BYSCORE). It does not remove them; call Unschedule once each
+// one has been safely re-queued.
+func (q *Queue) Due(ctx context.Context, now time.Time, limit int64) ([]string, error) {
+	ids, err := q.rdb.ZRangeArgs(ctx, redis.ZRangeArgs{
+		Key:     DelayedKey,
+		Start:   "-inf",
+		Stop:    strconv.FormatInt(now.UnixMilli(), 10),
+		ByScore: true,
+		Count:   limit,
+	}).Result()
+	if err != nil {
+		return nil, fmt.Errorf("read due jobs: %w", err)
+	}
+	return ids, nil
+}
+
+// Unschedule removes a job from the delayed set (ZREM).
+func (q *Queue) Unschedule(ctx context.Context, jobID string) error {
+	if err := q.rdb.ZRem(ctx, DelayedKey, jobID).Err(); err != nil {
+		return fmt.Errorf("unschedule job %s: %w", jobID, err)
+	}
+	return nil
+}
+
+// DeadLetter appends a dead job to the DLQ stream (XADD with MAXLEN).
+func (q *Queue) DeadLetter(ctx context.Context, jobID, reason string) error {
+	err := q.rdb.XAdd(ctx, &redis.XAddArgs{
+		Stream: DLQStream,
+		MaxLen: dlqMaxLen,
+		Approx: true, // "~" trimming: much cheaper, may keep a few extra
+		Values: map[string]any{"job_id": jobID, "reason": reason},
+	}).Err()
+	if err != nil {
+		return fmt.Errorf("dead-letter job %s: %w", jobID, err)
 	}
 	return nil
 }
