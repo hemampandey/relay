@@ -7,10 +7,10 @@ GOLANGCI_VERSION := v2.16.0
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
-up: ## Build and start the whole stack (databases, migrations, api, workers, mock LLM)
+up: ## Build and start the whole stack (databases, migrations, api, workers, scheduler, mock LLM)
 	$(COMPOSE) up -d --wait postgres redis
 	$(MAKE) migrate
-	$(COMPOSE) up -d --build --wait mockllm api worker
+	$(COMPOSE) up -d --build --wait mockllm api worker scheduler
 
 down: ## Stop the stack (data is kept)
 	$(COMPOSE) down
@@ -28,8 +28,8 @@ migrate-force: ## Clear a "dirty" flag after a failed migration: make migrate-fo
 	@test -n "$(V)" || { echo "usage: make migrate-force V=<version>"; exit 1; }
 	$(COMPOSE) run --rm migrate force $(V)
 
-logs: ## Follow logs of the api and workers
-	$(COMPOSE) logs -f api worker
+logs: ## Follow logs of the api, workers and scheduler
+	$(COMPOSE) logs -f api worker scheduler
 
 ps: ## Show running containers
 	$(COMPOSE) ps

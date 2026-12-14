@@ -1,5 +1,5 @@
-# Local development stack: Postgres, Redis, migrations, API, workers and the
-# mock LLM. The scheduler, Prometheus and Grafana join in later phases.
+# Local development stack: Postgres, Redis, migrations, API, workers, the
+# scheduler and the mock LLM. Prometheus and Grafana join in Phase 5.
 #
 # Passwords here are for local development only. Real deployments read
 # secrets from environment variables / GitHub secrets (Phase 8).
@@ -62,13 +62,19 @@ services:
         condition: service_healthy
 
   mockllm:
-    build: { context: .., args: { CMD: mockllm } }
+    build: { context: .., target: mockllm }
     environment:
       MOCK_LATENCY: ${MOCK_LATENCY:-200ms}
+      MOCK_LATENCY_JITTER: ${MOCK_LATENCY_JITTER:-50ms}
       MOCK_TOKENS_OUT: ${MOCK_TOKENS_OUT:-150}
+      # Misbehave a little by default, so retries are visible in the logs.
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0.05}
+      MOCK_429_RATE: ${MOCK_429_RATE:-0.02}
+      MOCK_RETRY_AFTER: ${MOCK_RETRY_AFTER:-1s}
+      MOCK_TIMEOUT_RATE: ${MOCK_TIMEOUT_RATE:-0}
 
   api:
-    build: { context: .., args: { CMD: api } }
+    build: { context: .., target: api }
     environment:
       <<: *relay-env
       # Local development key only. Format: id:secret[,id:secret...]
@@ -80,11 +86,12 @@ services:
       redis: { condition: service_healthy }
 
   worker:
-    build: { context: .., args: { CMD: worker } }
+    build: { context: .., target: worker }
     environment:
       <<: *relay-env
       RELAY_MOCKLLM_URL: http://mockllm:9000
       RELAY_WORKER_CONCURRENCY: ${RELAY_WORKER_CONCURRENCY:-4}
+      RELAY_PROVIDER_TIMEOUT: ${RELAY_PROVIDER_TIMEOUT:-10s}
     # Two worker processes in the same consumer group share the work.
     deploy:
       replicas: 2
@@ -92,6 +99,14 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       mockllm: { condition: service_started }
+
+  scheduler:
+    build: { context: .., target: scheduler }
+    environment:
+      <<: *relay-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
 
 volumes:
   pgdata:
