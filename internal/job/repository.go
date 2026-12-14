@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -40,13 +41,13 @@ const columns = `id::text, api_key_id, type, provider, payload, priority, state,
 	attempt, max_attempts, result, last_error, tokens_in, tokens_out,
 	cost_usd::float8, run_at, created_at, started_at, finished_at`
 
-// Create inserts a new job in the queued state and returns it.
+// Create inserts a new job (queued or scheduled) and returns it.
 func (r *Repository) Create(ctx context.Context, nj NewJob) (Job, error) {
 	row := r.pool.QueryRow(ctx, `
-		INSERT INTO jobs (api_key_id, type, provider, payload, priority, state, max_attempts)
-		VALUES ($1, $2, $3, $4, $5, 'queued', $6)
+		INSERT INTO jobs (api_key_id, type, provider, payload, priority, state, max_attempts, run_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING `+columns,
-		nj.APIKeyID, nj.Type, nj.Provider, nj.Payload, nj.Priority, nj.MaxAttempts)
+		nj.APIKeyID, nj.Type, nj.Provider, nj.Payload, nj.Priority, nj.State, nj.MaxAttempts, nj.RunAt)
 
 	j, err := scanJob(row)
 	if err != nil {
@@ -117,8 +118,8 @@ func (r *Repository) MarkSucceeded(ctx context.Context, id string, attempt int, 
 	return nil
 }
 
-// MarkDead records a permanent failure for the given attempt.
-// Phase 2 adds retries; until then every failure is final.
+// MarkDead records a permanent failure for the given attempt: either the
+// error was not retryable, or the job has used up all its attempts.
 func (r *Repository) MarkDead(ctx context.Context, id string, attempt int, reason string) error {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE jobs
@@ -132,6 +133,96 @@ func (r *Repository) MarkDead(ctx context.Context, id string, attempt int, reaso
 		return ErrStaleAttempt
 	}
 	return nil
+}
+
+// MarkRetrying records a retryable failure and when the next attempt is due.
+// The job waits in the "retrying" state until the scheduler re-queues it.
+func (r *Repository) MarkRetrying(ctx context.Context, id string, attempt int, reason string, runAt time.Time) error {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE jobs
+		SET state = 'retrying', last_error = $3, run_at = $4
+		WHERE id = $1 AND state = 'running' AND attempt = $2`,
+		id, attempt, reason, runAt)
+	if err != nil {
+		return fmt.Errorf("mark job %s retrying: %w", id, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrStaleAttempt
+	}
+	return nil
+}
+
+// MarkQueued moves a scheduled or retrying job back to queued. The scheduler
+// calls it when the job's run_at time arrives. Returns ErrNotClaimable if
+// the job is in any other state (e.g. it was cancelled meanwhile).
+func (r *Repository) MarkQueued(ctx context.Context, id string) (Job, error) {
+	return r.transition(ctx, `
+		UPDATE jobs SET state = 'queued'
+		WHERE id = $1 AND state IN ('scheduled', 'retrying')
+		RETURNING `+columns, id)
+}
+
+// RequeueDead sends a dead job back to the queue (POST /v1/dlq/{id}/retry).
+//
+// The attempt counter keeps counting up instead of resetting to 0, so no
+// attempt number is ever reused and the conditional updates stay safe. To
+// give the job a fresh set of tries, max_attempts is raised by the same
+// amount instead: a job that died at 5/5 continues as 5/10.
+func (r *Repository) RequeueDead(ctx context.Context, id string) (Job, error) {
+	return r.transition(ctx, `
+		UPDATE jobs
+		SET state = 'queued', max_attempts = attempt + max_attempts, finished_at = NULL
+		WHERE id = $1 AND state = 'dead'
+		RETURNING `+columns, id)
+}
+
+// Cancel marks a job as cancelled if it has not started running.
+//
+// The allowed starting states come from the state machine (state.go), and
+// `state = ANY($2)` checks membership in that list.
+func (r *Repository) Cancel(ctx context.Context, id string) (Job, error) {
+	return r.transition(ctx, `
+		UPDATE jobs SET state = 'cancelled', finished_at = now()
+		WHERE id = $1 AND state = ANY($2)
+		RETURNING `+columns, id, sourcesOf(StateCancelled))
+}
+
+// ListDead returns a client's dead jobs, newest first.
+func (r *Repository) ListDead(ctx context.Context, apiKeyID string, limit int) ([]Job, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT `+columns+` FROM jobs
+		WHERE api_key_id = $1 AND state = 'dead'
+		ORDER BY finished_at DESC
+		LIMIT $2`, apiKeyID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list dead jobs: %w", err)
+	}
+	// pgx.CollectRows reads every row with scanJob and closes rows for us.
+	jobs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Job, error) {
+		return scanJob(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list dead jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// transition runs a conditional UPDATE ... RETURNING and maps "no row
+// matched" to ErrNotClaimable.
+func (r *Repository) transition(ctx context.Context, sql string, args ...any) (Job, error) {
+	// args ...any is a variadic parameter: any number of arguments of any
+	// type, received as a slice. args... passes the slice on unchanged.
+	if id, _ := args[0].(string); !validUUID(id) {
+		return Job{}, ErrNotFound
+	}
+	j, err := scanJob(r.pool.QueryRow(ctx, sql, args...))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Job{}, ErrNotClaimable
+	}
+	if err != nil {
+		return Job{}, fmt.Errorf("update job %v: %w", args[0], err)
+	}
+	return j, nil
 }
 
 // scanJob copies one result row into a Job. pgx.Row is an interface, so this

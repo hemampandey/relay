@@ -14,8 +14,7 @@ import (
 // from passing an arbitrary string where a State is expected.
 type State string
 
-// The full lifecycle. Phase 1 only uses queued -> running -> succeeded/dead;
-// the others arrive with retries (Phase 2) and cancellation.
+// The full lifecycle. See state.go for which moves between them are allowed.
 const (
 	StateScheduled State = "scheduled"
 	StateQueued    State = "queued"
@@ -74,8 +73,8 @@ type CompletionResult struct {
 	Text string `json:"text"`
 }
 
-// NewJob holds the fields a client chooses when submitting a job.
-// Everything else (ID, state, timestamps) is set by the database.
+// NewJob holds the fields set when a job is submitted. Everything else
+// (ID, attempt, timestamps) is set by the database.
 type NewJob struct {
 	APIKeyID    string
 	Type        string
@@ -83,4 +82,6 @@ type NewJob struct {
 	Payload     json.RawMessage
 	Priority    Priority
 	MaxAttempts int
+	State       State      // StateQueued, or StateScheduled for a future RunAt
+	RunAt       *time.Time // nil means "run as soon as possible"
 }
