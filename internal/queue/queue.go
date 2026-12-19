@@ -98,17 +98,30 @@ func (q *Queue) EnsureGroup(ctx context.Context) error {
 	return nil
 }
 
-// Read waits up to `block` for new messages for this consumer (XREADGROUP).
-// It returns an empty slice, not an error, when nothing arrived in time.
+// Read returns up to `count` new messages for this consumer, high priority
+// first. It waits up to `block` if there are none, and returns an empty
+// slice (not an error) if nothing arrived in time.
 //
-// Phase 1 reads both streams in one call, so priority is not strictly
-// enforced yet. Phase 4 makes workers always drain "high" first.
+// Priority is strict: "high" is checked on its own first, without waiting.
+// Only if it is empty does the consumer wait on both streams together, so a
+// high-priority job that arrives during the wait is still picked up at once.
 func (q *Queue) Read(ctx context.Context, consumer string, count int64, block time.Duration) ([]Message, error) {
+	// Block: -1 means "don't wait at all". Careful: in go-redis, Block: 0
+	// would send BLOCK 0, which in Redis means "wait forever".
+	msgs, err := q.read(ctx, consumer, count, -1, StreamName(job.PriorityHigh))
+	if err != nil || len(msgs) > 0 {
+		return msgs, err
+	}
+	return q.read(ctx, consumer, count, block, streams...)
+}
+
+// read runs one XREADGROUP over the given streams.
+func (q *Queue) read(ctx context.Context, consumer string, count int64, block time.Duration, names ...string) ([]Message, error) {
 	// XREADGROUP takes all stream names followed by one ID per stream.
 	// ">" means "messages never delivered to anyone in this group".
-	args := make([]string, 0, 2*len(streams))
-	args = append(args, streams...)
-	for range streams {
+	args := make([]string, 0, 2*len(names))
+	args = append(args, names...)
+	for range names {
 		args = append(args, ">")
 	}
 
@@ -120,12 +133,14 @@ func (q *Queue) Read(ctx context.Context, consumer string, count int64, block ti
 		Block:    block,
 	}).Result()
 	if errors.Is(err, redis.Nil) {
-		return nil, nil // timed out with no messages
+		return nil, nil // nothing available
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read from streams: %w", err)
 	}
 
+	// Redis returns streams in the order we listed them, and we always list
+	// high before normal, so high-priority messages come first here too.
 	var msgs []Message
 	for _, stream := range res {
 		for _, m := range stream.Messages {
