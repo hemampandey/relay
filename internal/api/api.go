@@ -129,26 +129,49 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	nj.APIKeyID = apiKeyIDFrom(r.Context())
 
-	j, err := s.repo.Create(r.Context(), nj)
+	// Idempotency-Key lets a client safely retry a submit (after a timeout,
+	// or a double-click) without creating a second job.
+	nj.IdempotencyKey = r.Header.Get("Idempotency-Key")
+	// TODO(me): reject an Idempotency-Key longer than 255 characters with a
+	// 400 "Idempotency-Key must be at most 255 characters". Put the limit in
+	// a constant next to maxBodyBytes, and add a case to TestSubmitRejectsBadJSON's
+	// neighbour in api_test.go (a request with a 256-character key -> 400).
+	// Hint: strings.Repeat("k", 256) builds a long test key.
+
+	j, created, err := s.repo.Create(r.Context(), nj)
 	if err != nil {
 		s.logger.Error("create job failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "could not save job")
 		return
 	}
 
-	// Known gap (dual write): the job is saved in Postgres, but if Redis is
-	// down this write fails and the job has no stream message or delayed
-	// entry, so nothing will ever pick it up. Phase 3 adds a sweeper that
-	// re-enqueues jobs stuck waiting for too long.
+	if !created {
+		// The key was used before. Reusing a key for a DIFFERENT request is
+		// almost certainly a client bug, so say so instead of quietly
+		// returning an unrelated job.
+		if !sameRequest(j, nj) {
+			writeError(w, http.StatusUnprocessableEntity, "Idempotency-Key was already used for a different request")
+			return
+		}
+		// Same request again: return the original job, and don't enqueue
+		// it a second time.
+		w.Header().Set("Idempotent-Replayed", "true")
+		w.Header().Set("Location", "/v1/jobs/"+j.ID)
+		writeJSON(w, http.StatusAccepted, toResponse(j))
+		return
+	}
+
+	// Dual write: the job is saved in Postgres; now add it to Redis. If this
+	// fails (or we crash right here), the job is "queued" in Postgres but
+	// on no stream. The scheduler's sweeper finds such jobs and enqueues
+	// them, so the client can be told the job was accepted regardless.
 	if j.State == job.StateScheduled {
 		err = s.queue.ScheduleAt(r.Context(), j.ID, *j.RunAt)
 	} else {
 		err = s.queue.Enqueue(r.Context(), j.ID, j.Priority)
 	}
 	if err != nil {
-		s.logger.Error("enqueue job failed", "job_id", j.ID, "error", err)
-		writeError(w, http.StatusServiceUnavailable, "job saved but could not be queued")
-		return
+		s.logger.Error("enqueue job failed; the sweeper will retry it", "job_id", j.ID, "error", err)
 	}
 
 	s.logger.Info("job submitted", "job_id", j.ID, "api_key_id", j.APIKeyID, "priority", j.Priority, "state", j.State)
@@ -264,6 +287,21 @@ func (s *Server) loadOwnJob(w http.ResponseWriter, r *http.Request) (job.Job, bo
 		return job.Job{}, false
 	}
 	return j, true
+}
+
+// sameRequest reports whether an existing job was created from the same
+// request as nj. Payloads are compared after decoding, because Postgres
+// stores JSONB in its own normalised format (key order, spacing).
+func sameRequest(existing job.Job, nj job.NewJob) bool {
+	var a, b job.CompletionPayload
+	if json.Unmarshal(existing.Payload, &a) != nil || json.Unmarshal(nj.Payload, &b) != nil {
+		return false
+	}
+	return a == b && // structs whose fields are all comparable can use ==
+		existing.Type == nj.Type &&
+		existing.Provider == nj.Provider &&
+		existing.Priority == nj.Priority &&
+		existing.MaxAttempts == nj.MaxAttempts
 }
 
 // writeJSON sends v as a JSON response with the given status code.

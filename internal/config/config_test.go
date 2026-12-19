@@ -44,6 +44,9 @@ func TestLoad(t *testing.T) {
 				RetryBase:         time.Second,
 				RetryCap:          5 * time.Minute,
 				SchedulerInterval: 500 * time.Millisecond,
+				VisibilityTimeout: 2 * time.Minute,
+				SweepAfter:        10 * time.Minute,
+				ShutdownTimeout:   30 * time.Second,
 			},
 		},
 		{
@@ -61,6 +64,9 @@ func TestLoad(t *testing.T) {
 				"RELAY_RETRY_BASE":         "2s",
 				"RELAY_RETRY_CAP":          "1m",
 				"RELAY_SCHEDULER_INTERVAL": "1s",
+				"RELAY_VISIBILITY_TIMEOUT": "1m",
+				"RELAY_SWEEP_AFTER":        "5m",
+				"RELAY_SHUTDOWN_TIMEOUT":   "20s",
 			},
 			want: Config{
 				HTTPAddr:          ":9090",
@@ -75,6 +81,9 @@ func TestLoad(t *testing.T) {
 				RetryBase:         2 * time.Second,
 				RetryCap:          time.Minute,
 				SchedulerInterval: time.Second,
+				VisibilityTimeout: time.Minute,
+				SweepAfter:        5 * time.Minute,
+				ShutdownTimeout:   20 * time.Second,
 			},
 		},
 		{

@@ -42,8 +42,19 @@ type Config struct {
 	RetryBase time.Duration
 	RetryCap  time.Duration
 
-	// SchedulerInterval is how often the scheduler looks for due jobs.
+	// SchedulerInterval is how often the scheduler does its housekeeping.
 	SchedulerInterval time.Duration
+	// VisibilityTimeout is how long a job's message may go without a
+	// heartbeat before the scheduler reclaims it from its (presumed dead)
+	// worker. Workers heartbeat 4 times per timeout, so it only needs to be
+	// long enough to ride out a few missed heartbeats (e.g. a Redis blip).
+	VisibilityTimeout time.Duration
+	// SweepAfter is how long a job may sit in "queued" before the scheduler
+	// assumes its stream message is missing and enqueues it again.
+	SweepAfter time.Duration
+	// ShutdownTimeout is how long a worker lets in-flight jobs finish after
+	// SIGTERM, and how long the API lets open requests finish.
+	ShutdownTimeout time.Duration
 }
 
 // APIKey pairs a public client identifier with its secret key. Only the ID
@@ -107,6 +118,9 @@ func Load(lookup LookupFunc) (Config, error) {
 		{"RELAY_RETRY_BASE", "1s", &cfg.RetryBase},
 		{"RELAY_RETRY_CAP", "5m", &cfg.RetryCap},
 		{"RELAY_SCHEDULER_INTERVAL", "500ms", &cfg.SchedulerInterval},
+		{"RELAY_VISIBILITY_TIMEOUT", "2m", &cfg.VisibilityTimeout},
+		{"RELAY_SWEEP_AFTER", "10m", &cfg.SweepAfter},
+		{"RELAY_SHUTDOWN_TIMEOUT", "30s", &cfg.ShutdownTimeout},
 	}
 	for _, d := range durations {
 		v, err := time.ParseDuration(getOr(lookup, d.key, d.def))

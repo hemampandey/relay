@@ -45,9 +45,8 @@ func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 
 	// signal.NotifyContext returns a context that is cancelled when the
-	// process gets Ctrl+C (SIGINT) or `docker stop` (SIGTERM). Every loop and
-	// call below receives this ctx, so one signal tells them all to stop.
-	// (Phase 3 turns this into a full graceful shutdown with a deadline.)
+	// process gets Ctrl+C (SIGINT) or `docker stop` (SIGTERM). The worker
+	// treats that as "stop taking new jobs, finish the current ones".
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -61,12 +60,14 @@ func run() error {
 	defer func() { _ = rdb.Close() }()
 
 	w := worker.New(worker.Config{
-		Name:            name,
-		Concurrency:     cfg.WorkerConcurrency,
-		ProviderTimeout: cfg.ProviderTimeout,
-		Retry:           retry.Policy{Base: cfg.RetryBase, Cap: cfg.RetryCap},
-		Repo:            job.NewRepository(pool),
-		Queue:           queue.New(rdb),
+		Name:              name,
+		Concurrency:       cfg.WorkerConcurrency,
+		ProviderTimeout:   cfg.ProviderTimeout,
+		VisibilityTimeout: cfg.VisibilityTimeout,
+		ShutdownTimeout:   cfg.ShutdownTimeout,
+		Retry:             retry.Policy{Base: cfg.RetryBase, Cap: cfg.RetryCap},
+		Repo:              job.NewRepository(pool),
+		Queue:             queue.New(rdb),
 		// No client-level timeout: each call gets its own deadline from ctx.
 		Providers: []provider.Provider{provider.NewMock(cfg.MockLLMURL, &http.Client{})},
 		Logger:    logger,

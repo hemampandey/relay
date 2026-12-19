@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,7 +40,10 @@ func run() error {
 	}
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
-	ctx := context.Background()
+
+	// Cancelled on Ctrl+C or `docker stop`.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	// A pool keeps several Postgres connections open and lends them to
 	// concurrent requests, instead of reconnecting for every query.
@@ -65,11 +70,31 @@ func run() error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	logger.Info("api listening", "addr", cfg.HTTPAddr)
-	// ListenAndServe blocks until the server stops. ErrServerClosed is the
-	// normal result of a clean shutdown, so it is not treated as a failure.
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	// ListenAndServe blocks until the server stops, so it runs in its own
+	// goroutine while this one waits for a shutdown signal. The buffered
+	// channel (capacity 1) lets the goroutine send its error and exit even
+	// if nobody is receiving at that moment.
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("api listening", "addr", cfg.HTTPAddr)
+		serveErr <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-serveErr:
+		// The server stopped on its own, e.g. the port was already in use.
 		return fmt.Errorf("listen on %s: %w", cfg.HTTPAddr, err)
+	case <-ctx.Done():
 	}
+
+	// Shutdown stops accepting new connections and waits for in-flight
+	// requests to finish, up to the deadline.
+	logger.Info("shutting down: finishing open requests", "deadline", cfg.ShutdownTimeout.String())
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown: %w", err)
+	}
+	logger.Info("api stopped cleanly")
 	return nil
 }
