@@ -12,6 +12,8 @@ x-relay-env: &relay-env
   RELAY_DATABASE_URL: postgres://relay:${RELAY_PG_PASSWORD:-relay}@postgres:5432/relay?sslmode=disable
   RELAY_REDIS_ADDR: redis:6379
   RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
+  RELAY_VISIBILITY_TIMEOUT: ${RELAY_VISIBILITY_TIMEOUT:-2m}
+  RELAY_SHUTDOWN_TIMEOUT: ${RELAY_SHUTDOWN_TIMEOUT:-30s}
 
 services:
   postgres:
@@ -95,6 +97,10 @@ services:
     # Two worker processes in the same consumer group share the work.
     deploy:
       replicas: 2
+    # `docker stop` sends SIGTERM, waits this long, then sends SIGKILL.
+    # It must exceed RELAY_SHUTDOWN_TIMEOUT (30s) so in-flight jobs get
+    # their full chance to finish (Docker's default is only 10s).
+    stop_grace_period: 40s
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
