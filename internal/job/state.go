@@ -7,7 +7,8 @@ import "slices"
 //
 //	scheduled ─► queued ─► running ─► succeeded
 //	    │          │          ├─► retrying ─► queued
-//	    │          │          └─► dead ─► queued   (manual retry from the DLQ)
+//	    │          │          ├─► dead ─► queued   (manual retry from the DLQ)
+//	    │          │          └─► queued           (worker lost; job reclaimed)
 //	    └──────────┴─► cancelled   (also from retrying)
 //
 // Two layers enforce it:
@@ -17,7 +18,7 @@ import "slices"
 var transitions = map[State][]State{
 	StateScheduled: {StateQueued, StateCancelled},
 	StateQueued:    {StateRunning, StateCancelled},
-	StateRunning:   {StateSucceeded, StateRetrying, StateDead},
+	StateRunning:   {StateSucceeded, StateRetrying, StateDead, StateQueued},
 	StateRetrying:  {StateQueued, StateCancelled},
 	StateDead:      {StateQueued},
 	StateSucceeded: {}, // final

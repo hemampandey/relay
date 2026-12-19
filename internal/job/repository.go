@@ -41,19 +41,56 @@ const columns = `id::text, api_key_id, type, provider, payload, priority, state,
 	attempt, max_attempts, result, last_error, tokens_in, tokens_out,
 	cost_usd::float8, run_at, created_at, started_at, finished_at`
 
-// Create inserts a new job (queued or scheduled) and returns it.
-func (r *Repository) Create(ctx context.Context, nj NewJob) (Job, error) {
-	row := r.pool.QueryRow(ctx, `
-		INSERT INTO jobs (api_key_id, type, provider, payload, priority, state, max_attempts, run_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING `+columns,
-		nj.APIKeyID, nj.Type, nj.Provider, nj.Payload, nj.Priority, nj.State, nj.MaxAttempts, nj.RunAt)
-
-	j, err := scanJob(row)
-	if err != nil {
-		return Job{}, fmt.Errorf("insert job: %w", err)
+// Create inserts a new job (queued or scheduled) and returns it, with
+// created = true.
+//
+// If nj has an IdempotencyKey that this client already used, no new job is
+// inserted: Create returns the ORIGINAL job with created = false. This is
+// safe even when two identical requests arrive at the same instant, because
+// the database decides, not our code:
+//
+//   - The unique index on (api_key_id, idempotency_key) lets only one
+//     INSERT succeed. The other request's INSERT waits for the first to
+//     commit, then "ON CONFLICT DO NOTHING" makes it insert nothing.
+//   - That request then reads the winner's row with a plain SELECT.
+//
+// A "check first, then insert" approach in Go would have a race: both
+// requests could check, both see nothing, and both insert.
+func (r *Repository) Create(ctx context.Context, nj NewJob) (j Job, created bool, err error) {
+	// An empty key is stored as NULL. The unique index is partial (WHERE
+	// idempotency_key IS NOT NULL), so jobs without a key never conflict.
+	var key *string
+	if nj.IdempotencyKey != "" {
+		key = &nj.IdempotencyKey
 	}
-	return j, nil
+
+	row := r.pool.QueryRow(ctx, `
+		INSERT INTO jobs (api_key_id, type, provider, payload, priority, state,
+		                  max_attempts, run_at, idempotency_key, queued_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+		        CASE WHEN $6 = 'queued' THEN now() END)
+		ON CONFLICT (api_key_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+		DO NOTHING
+		RETURNING `+columns,
+		nj.APIKeyID, nj.Type, nj.Provider, nj.Payload, nj.Priority, nj.State,
+		nj.MaxAttempts, nj.RunAt, key)
+
+	j, err = scanJob(row)
+	if err == nil {
+		return j, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) || key == nil {
+		return Job{}, false, fmt.Errorf("insert job: %w", err)
+	}
+
+	// No row returned: the key was already used. Return that job.
+	j, err = scanJob(r.pool.QueryRow(ctx, `
+		SELECT `+columns+` FROM jobs
+		WHERE api_key_id = $1 AND idempotency_key = $2`, nj.APIKeyID, *key))
+	if err != nil {
+		return Job{}, false, fmt.Errorf("load job for idempotency key: %w", err)
+	}
+	return j, false, nil
 }
 
 // Get returns the job with the given ID, or ErrNotFound.
@@ -157,9 +194,52 @@ func (r *Repository) MarkRetrying(ctx context.Context, id string, attempt int, r
 // the job is in any other state (e.g. it was cancelled meanwhile).
 func (r *Repository) MarkQueued(ctx context.Context, id string) (Job, error) {
 	return r.transition(ctx, `
-		UPDATE jobs SET state = 'queued'
+		UPDATE jobs SET state = 'queued', queued_at = now()
 		WHERE id = $1 AND state IN ('scheduled', 'retrying')
 		RETURNING `+columns, id)
+}
+
+// Requeue puts a running job back in the queue because its worker stopped
+// responding (crashed, killed, or frozen). It only applies while the job
+// is still on the same attempt, so a worker that finished in the meantime
+// wins and its result is kept.
+func (r *Repository) Requeue(ctx context.Context, id string, attempt int) (Job, error) {
+	return r.transition(ctx, `
+		UPDATE jobs SET state = 'queued', queued_at = now()
+		WHERE id = $1 AND state = 'running' AND attempt = $2
+		RETURNING `+columns, id, attempt)
+}
+
+// SweepStale finds up to `limit` jobs that look lost between Postgres and
+// Redis, marks them queued (resetting queued_at), and returns them so the
+// caller can put them on a stream again. A job looks lost if it is:
+//
+//   - queued for longer than `olderThan`, or
+//   - scheduled with a run_at more than `olderThan` in the past.
+//
+// FOR UPDATE SKIP LOCKED makes this safe with several schedulers: each one
+// locks the rows it picks, and the others skip those rows instead of waiting.
+func (r *Repository) SweepStale(ctx context.Context, olderThan time.Duration, limit int) ([]Job, error) {
+	rows, err := r.pool.Query(ctx, `
+		UPDATE jobs SET state = 'queued', queued_at = now()
+		WHERE id IN (
+			SELECT id FROM jobs
+			WHERE (state = 'queued'    AND queued_at < now() - $1 * interval '1 millisecond')
+			   OR (state = 'scheduled' AND run_at    < now() - $1 * interval '1 millisecond')
+			LIMIT $2
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING `+columns, olderThan.Milliseconds(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("sweep stale jobs: %w", err)
+	}
+	jobs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Job, error) {
+		return scanJob(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sweep stale jobs: %w", err)
+	}
+	return jobs, nil
 }
 
 // RequeueDead sends a dead job back to the queue (POST /v1/dlq/{id}/retry).
@@ -171,7 +251,8 @@ func (r *Repository) MarkQueued(ctx context.Context, id string) (Job, error) {
 func (r *Repository) RequeueDead(ctx context.Context, id string) (Job, error) {
 	return r.transition(ctx, `
 		UPDATE jobs
-		SET state = 'queued', max_attempts = attempt + max_attempts, finished_at = NULL
+		SET state = 'queued', max_attempts = attempt + max_attempts, finished_at = NULL,
+		    queued_at = now()
 		WHERE id = $1 AND state = 'dead'
 		RETURNING `+columns, id)
 }

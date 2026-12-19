@@ -21,6 +21,8 @@ func TestCanTransition(t *testing.T) {
 		{StateRetrying, StateQueued, true},
 		{StateRunning, StateDead, true},
 		{StateDead, StateQueued, true},
+		// Crash recovery: a job whose worker vanished goes back to the queue.
+		{StateRunning, StateQueued, true},
 		// Delayed jobs and cancellation.
 		{StateScheduled, StateQueued, true},
 		{StateQueued, StateCancelled, true},

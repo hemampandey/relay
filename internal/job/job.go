@@ -84,4 +84,7 @@ type NewJob struct {
 	MaxAttempts int
 	State       State      // StateQueued, or StateScheduled for a future RunAt
 	RunAt       *time.Time // nil means "run as soon as possible"
+	// IdempotencyKey, if not empty, makes resubmitting the same request
+	// return the original job instead of creating a new one.
+	IdempotencyKey string
 }
