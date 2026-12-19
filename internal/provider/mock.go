@@ -5,10 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"strconv"
-	"time"
 
 	"github.com/hemampandey/relay/internal/mockllm"
 )
@@ -55,14 +52,7 @@ func (m *Mock) Complete(ctx context.Context, req CompletionRequest) (CompletionR
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		// Read at most 1 KiB of the error body; enough to log, not unbounded.
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return CompletionResponse{}, &StatusError{
-			Provider:   m.Name(),
-			StatusCode: resp.StatusCode,
-			Body:       string(msg),
-			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
-		}
+		return CompletionResponse{}, newStatusError(m.Name(), resp)
 	}
 
 	var out mockllm.Response
@@ -70,15 +60,4 @@ func (m *Mock) Complete(ctx context.Context, req CompletionRequest) (CompletionR
 		return CompletionResponse{}, fmt.Errorf("decode response: %w", err)
 	}
 	return CompletionResponse{Text: out.Text, TokensIn: out.TokensIn, TokensOut: out.TokensOut}, nil
-}
-
-// parseRetryAfter reads a Retry-After header given in whole seconds, e.g.
-// "3". The header may also be an HTTP date; we don't use that form, so it
-// (and anything unparsable) counts as "no hint" and returns 0.
-func parseRetryAfter(v string) time.Duration {
-	secs, err := strconv.Atoi(v)
-	if err != nil || secs < 0 {
-		return 0
-	}
-	return time.Duration(secs) * time.Second
 }

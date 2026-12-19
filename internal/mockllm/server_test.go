@@ -38,3 +38,15 @@ func TestMockRateLimitSendsRetryAfter(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Equal(t, "2", rec.Header().Get("Retry-After"))
 }
+
+func TestMockEnforcesRequestsPerMinute(t *testing.T) {
+	t.Parallel()
+	// 120/min = 2/s, and the bucket holds one second's worth: 2 requests.
+	h := NewHandler(Config{RequestsPerMinute: 120})
+
+	require.Equal(t, http.StatusOK, post(t, h).Code)
+	require.Equal(t, http.StatusOK, post(t, h).Code)
+	rec := post(t, h)
+	require.Equal(t, http.StatusTooManyRequests, rec.Code)
+	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+}

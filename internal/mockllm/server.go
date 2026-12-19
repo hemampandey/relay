@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -40,6 +41,11 @@ type Config struct {
 	RateLimitRate float64       // chance of HTTP 429
 	RetryAfter    time.Duration // Retry-After sent with each 429 (0 = header omitted)
 	TimeoutRate   float64       // chance the request hangs until the client gives up
+
+	// RequestsPerMinute, if above 0, makes the mock enforce a real rate
+	// limit like a provider would: requests beyond it get a 429. This is
+	// what Relay's adaptive limiter has to discover and adapt to.
+	RequestsPerMinute float64
 }
 
 // maxHang bounds a simulated timeout, in case a client has no deadline.
@@ -47,11 +53,19 @@ const maxHang = 5 * time.Minute
 
 // NewHandler returns the mock's HTTP handler.
 func NewHandler(cfg Config) http.Handler {
+	limiter := newBucket(cfg.RequestsPerMinute)
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/complete", func(w http.ResponseWriter, r *http.Request) {
 		var req Request
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+
+		if !limiter.allow() {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
 		}
 
@@ -118,4 +132,39 @@ func latency(cfg Config) time.Duration {
 // characters of English text, rounding up.
 func estimateTokens(s string) int {
 	return (len(s) + 3) / 4
+}
+
+// bucket is a simple in-memory token bucket holding one second's worth of
+// requests. Unlike Relay's limiter it only has to work inside this one
+// process, so a mutex is enough; no Redis needed.
+type bucket struct {
+	// mu guards the fields below. HTTP handlers run concurrently, one
+	// goroutine per request, so without the lock two requests could read
+	// and update `level` at the same time (a data race).
+	mu    sync.Mutex
+	rate  float64 // tokens per second; 0 = unlimited
+	level float64
+	last  time.Time
+}
+
+func newBucket(perMinute float64) *bucket {
+	rate := perMinute / 60
+	return &bucket{rate: rate, level: max(rate, 1), last: time.Now()}
+}
+
+func (b *bucket) allow() bool {
+	if b.rate <= 0 {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock() // unlock however we leave the function
+
+	now := time.Now()
+	b.level = min(max(b.rate, 1), b.level+now.Sub(b.last).Seconds()*b.rate)
+	b.last = now
+	if b.level < 1 {
+		return false
+	}
+	b.level--
+	return true
 }

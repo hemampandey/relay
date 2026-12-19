@@ -10,6 +10,7 @@
 //	MOCK_429_RATE        fraction of requests that get a 429  (default 0)
 //	MOCK_RETRY_AFTER     Retry-After sent with each 429       (default "1s")
 //	MOCK_TIMEOUT_RATE    fraction of requests that hang       (default 0)
+//	MOCK_RPM             real rate limit; above it, 429s      (default 0 = none)
 package main
 
 import (
@@ -38,13 +39,14 @@ func run() error {
 	// errors.Join combines them into a single error (nil if all are nil).
 	var errs []error
 	cfg := mockllm.Config{
-		Latency:       duration("MOCK_LATENCY", "200ms", &errs),
-		LatencyJitter: duration("MOCK_LATENCY_JITTER", "0s", &errs),
-		TokensOut:     integer("MOCK_TOKENS_OUT", "150", &errs),
-		ErrorRate:     rate("MOCK_ERROR_RATE", &errs),
-		RateLimitRate: rate("MOCK_429_RATE", &errs),
-		RetryAfter:    duration("MOCK_RETRY_AFTER", "1s", &errs),
-		TimeoutRate:   rate("MOCK_TIMEOUT_RATE", &errs),
+		Latency:           duration("MOCK_LATENCY", "200ms", &errs),
+		LatencyJitter:     duration("MOCK_LATENCY_JITTER", "0s", &errs),
+		TokensOut:         integer("MOCK_TOKENS_OUT", "150", &errs),
+		ErrorRate:         rate("MOCK_ERROR_RATE", &errs),
+		RateLimitRate:     rate("MOCK_429_RATE", &errs),
+		RetryAfter:        duration("MOCK_RETRY_AFTER", "1s", &errs),
+		TimeoutRate:       rate("MOCK_TIMEOUT_RATE", &errs),
+		RequestsPerMinute: float64(integer("MOCK_RPM", "0", &errs)),
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err
@@ -56,7 +58,8 @@ func run() error {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	logger.Info("mockllm listening", "addr", addr,
 		"latency", cfg.Latency.String(), "latency_jitter", cfg.LatencyJitter.String(),
-		"error_rate", cfg.ErrorRate, "rate_limit_rate", cfg.RateLimitRate, "timeout_rate", cfg.TimeoutRate)
+		"error_rate", cfg.ErrorRate, "rate_limit_rate", cfg.RateLimitRate, "timeout_rate", cfg.TimeoutRate,
+		"rpm", cfg.RequestsPerMinute)
 
 	srv := &http.Server{Addr: addr, Handler: mockllm.NewHandler(cfg), ReadHeaderTimeout: 5 * time.Second}
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
