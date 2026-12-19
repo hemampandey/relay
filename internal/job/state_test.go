@@ -32,9 +32,11 @@ func TestCanTransition(t *testing.T) {
 		// Forbidden: final states are final.
 		{StateSucceeded, StateRunning, false},
 		{StateCancelled, StateQueued, false},
-		// TODO(me): add two more forbidden transitions you think matter,
-		// e.g. could a succeeded job ever be dead-lettered? Could a dead
-		// job jump straight to running without being queued first?
+		// Forbidden: a finished job can't be dead-lettered after the fact,
+		// e.g. by a stale worker reporting an old attempt's failure.
+		{StateSucceeded, StateDead, false},
+		// Forbidden: a dead job must go back through the queue to run again.
+		{StateDead, StateRunning, false},
 	}
 
 	for _, tc := range tests {

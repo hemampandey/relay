@@ -80,6 +80,7 @@ func TestClassify(t *testing.T) {
 		{"429 rate limited", status(429), true, "rate_limited"},
 		{"500 server error", status(500), true, "server_error"},
 		{"503 unavailable", status(503), true, "server_error"},
+		{"408 request timeout", status(408), true, "timeout"},
 		{"400 bad request", status(400), false, "client_error"},
 		{"401 unauthorised", status(401), false, "client_error"},
 		{"our deadline expired", fmt.Errorf("call: %w", context.DeadlineExceeded), true, "timeout"},

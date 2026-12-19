@@ -39,10 +39,10 @@ func Classify(err error) Decision {
 			return Decision{Retryable: true, Reason: "rate_limited", RetryAfter: se.RetryAfter}
 		case se.StatusCode >= 500:
 			return Decision{Retryable: true, Reason: "server_error"}
-		// TODO(me): HTTP 408 (Request Timeout) is a 4xx code, but it means
-		// "the server gave up waiting", which is temporary. Add a case that
-		// makes it retryable with Reason "timeout", then add a test case for
-		// it in classify_test.go. Hint: http.StatusRequestTimeout.
+		case se.StatusCode == http.StatusRequestTimeout:
+			// 408 is a 4xx code, but it means "the server gave up waiting
+			// for the request", which is temporary, unlike other 4xx errors.
+			return Decision{Retryable: true, Reason: "timeout"}
 		default:
 			return Decision{Retryable: false, Reason: "client_error"}
 		}
