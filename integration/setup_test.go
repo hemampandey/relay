@@ -42,19 +42,42 @@ type stack struct {
 	pool   *pgxpool.Pool
 	rdb    *redis.Client
 	repo   *job.Repository
+	queue  *queue.Queue
 	apiURL string
+	prov   provider.Provider
+	opts   stackOptions
+	logger *slog.Logger
+}
+
+// stackOptions tunes a test stack. The zero value gives sensible defaults.
+type stackOptions struct {
+	// provider is the LLM the workers call. nil means the real mock LLM
+	// server; a fakeProvider scripts failures and delays exactly.
+	provider provider.Provider
+	// visibilityTimeout before an un-heartbeated job is reclaimed. Tests
+	// use a fraction of a second instead of the real default of 2 minutes.
+	visibilityTimeout time.Duration
+	// sweepAfter before a queued job is assumed lost and re-enqueued.
+	sweepAfter time.Duration
+	// noWorker starts no worker, so a test can set up a scenario first and
+	// then call startWorker (or build one with newWorker) itself.
+	noWorker bool
 }
 
 // newStack starts Postgres and Redis containers, applies migrations, and
-// runs the API, one worker and the scheduler in-process. Everything is torn
-// down automatically when the test ends (t.Cleanup).
-//
-// prov is the LLM provider the worker uses. Pass nil for the real mock LLM
-// server, or a fake (see fakeProvider) to script failures exactly.
-func newStack(t *testing.T, prov provider.Provider) *stack {
+// runs the API, the scheduler and (unless opts.noWorker) one worker
+// in-process. Everything is torn down automatically when the test ends.
+func newStack(t *testing.T, opts stackOptions) *stack {
 	t.Helper() // failures are reported at the caller's line, not in here
 	ctx := t.Context()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if opts.visibilityTimeout == 0 {
+		opts.visibilityTimeout = 2 * time.Second
+	}
+	if opts.sweepAfter == 0 {
+		opts.sweepAfter = time.Minute
+	}
 
 	// --- Postgres ---
 	pg, err := postgres.Run(ctx, "postgres:16-alpine",
@@ -80,15 +103,17 @@ func newStack(t *testing.T, prov provider.Provider) *stack {
 
 	redisURL, err := rc.ConnectionString(ctx)
 	require.NoError(t, err)
-	opts, err := redis.ParseURL(redisURL)
+	redisOpts, err := redis.ParseURL(redisURL)
 	require.NoError(t, err)
-	rdb := redis.NewClient(opts)
+	rdb := redis.NewClient(redisOpts)
 	t.Cleanup(func() { _ = rdb.Close() })
 
 	repo := job.NewRepository(pool)
 	q := queue.New(rdb)
+	require.NoError(t, q.EnsureGroup(ctx))
 
 	// --- LLM provider and API, each on a random local port ---
+	prov := opts.provider
 	if prov == nil {
 		mock := httptest.NewServer(mockllm.NewHandler(mockllm.Config{Latency: 50 * time.Millisecond, TokensOut: 42}))
 		t.Cleanup(mock.Close)
@@ -104,24 +129,46 @@ func newStack(t *testing.T, prov provider.Provider) *stack {
 	}).Routes())
 	t.Cleanup(apiSrv.Close)
 
-	// --- Worker, running in a background goroutine ---
-	w := worker.New(worker.Config{
-		Name:            "test-worker",
-		Concurrency:     2,
-		ProviderTimeout: 5 * time.Second,
-		// Tiny delays so retry tests finish in milliseconds, not minutes.
-		Retry:     retry.Policy{Base: 10 * time.Millisecond, Cap: 50 * time.Millisecond},
-		Repo:      repo,
-		Queue:     q,
-		Providers: []provider.Provider{prov},
-		Logger:    logger,
-	})
-	sched := scheduler.New(repo, q, 20*time.Millisecond, logger)
+	s := &stack{pool: pool, rdb: rdb, repo: repo, queue: q, apiURL: apiSrv.URL, prov: prov, opts: opts, logger: logger}
 
-	runInBackground(t, ctx, w.Run)
+	// --- Scheduler and worker, each in a background goroutine ---
+	sched := scheduler.New(scheduler.Config{
+		Repo:              repo,
+		Queue:             q,
+		Interval:          20 * time.Millisecond,
+		VisibilityTimeout: opts.visibilityTimeout,
+		SweepAfter:        opts.sweepAfter,
+		Logger:            logger,
+	})
 	runInBackground(t, ctx, sched.Run)
 
-	return &stack{pool: pool, rdb: rdb, repo: repo, apiURL: apiSrv.URL}
+	if !opts.noWorker {
+		s.startWorker(t, "test-worker")
+	}
+	return s
+}
+
+// newWorker builds (but does not start) a worker for this stack.
+func (s *stack) newWorker(name string, shutdownTimeout time.Duration) *worker.Worker {
+	return worker.New(worker.Config{
+		Name:              name,
+		Concurrency:       2,
+		ProviderTimeout:   10 * time.Second,
+		VisibilityTimeout: s.opts.visibilityTimeout,
+		ShutdownTimeout:   shutdownTimeout,
+		// Tiny delays so retry tests finish in milliseconds, not minutes.
+		Retry:     retry.Policy{Base: 10 * time.Millisecond, Cap: 50 * time.Millisecond},
+		Repo:      s.repo,
+		Queue:     s.queue,
+		Providers: []provider.Provider{s.prov},
+		Logger:    s.logger,
+	})
+}
+
+// startWorker runs a new worker until the test ends.
+func (s *stack) startWorker(t *testing.T, name string) {
+	t.Helper()
+	runInBackground(t, t.Context(), s.newWorker(name, 5*time.Second).Run)
 }
 
 // runInBackground starts run in its own goroutine and, when the test ends,

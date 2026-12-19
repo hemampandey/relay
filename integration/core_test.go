@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,7 +20,7 @@ import (
 // TestJobSucceedsEndToEnd proves the Phase 1 core path:
 // POST /v1/jobs -> Postgres + Redis -> worker -> mock LLM -> succeeded.
 func TestJobSucceedsEndToEnd(t *testing.T) {
-	s := newStack(t, nil)
+	s := newStack(t, stackOptions{})
 
 	// 1. Submit a job through the real HTTP API.
 	body := `{"type":"llm.completion","provider":"mock",
@@ -69,16 +70,30 @@ func TestJobSucceedsEndToEnd(t *testing.T) {
 // do sends one request to the API and returns the status code and body.
 func (s *stack) do(t *testing.T, method, path, apiKey, body string) (int, []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, s.apiURL+path, strings.NewReader(body))
+	code, _, respBody, err := s.send(t.Context(), method, path, apiKey, body, nil)
 	require.NoError(t, err)
+	return code, respBody
+}
+
+// send is do without the test assertions, so it can be called from
+// goroutines other than the test's own (where require must not be used).
+func (s *stack) send(ctx context.Context, method, path, apiKey, body string, headers map[string]string) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, s.apiURL+path, strings.NewReader(body))
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	req.Header.Set("X-API-Key", apiKey)
 	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
+	if err != nil {
+		return 0, nil, nil, err
+	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	return resp.StatusCode, respBody
+	return resp.StatusCode, resp.Header, respBody, err
 }

@@ -19,13 +19,15 @@ import (
 )
 
 // fakeProvider is a scripted LLM: it fails its first `failFirst` calls with
-// HTTP `status`, then succeeds. failFirst < 0 means "always fail".
+// HTTP `status`, then succeeds. failFirst < 0 means "always fail". Each
+// call takes `delay` (cut short if the caller's context is cancelled).
 //
 // It satisfies provider.Provider simply by having Name and Complete, which
 // is how the worker can run against it without knowing it's a fake.
 type fakeProvider struct {
 	failFirst int32
 	status    int
+	delay     time.Duration
 	// atomic.Int32 can be incremented safely from many goroutines at once,
 	// without a mutex. The worker runs jobs concurrently, so a plain int
 	// here would be a data race (and `go test -race` would catch it).
@@ -34,8 +36,13 @@ type fakeProvider struct {
 
 func (f *fakeProvider) Name() string { return "mock" }
 
-func (f *fakeProvider) Complete(_ context.Context, _ provider.CompletionRequest) (provider.CompletionResponse, error) {
+func (f *fakeProvider) Complete(ctx context.Context, _ provider.CompletionRequest) (provider.CompletionResponse, error) {
 	n := f.calls.Add(1)
+	select {
+	case <-time.After(f.delay):
+	case <-ctx.Done():
+		return provider.CompletionResponse{}, ctx.Err()
+	}
 	if f.failFirst < 0 || n <= f.failFirst {
 		return provider.CompletionResponse{}, &provider.StatusError{Provider: "mock", StatusCode: f.status, Body: "injected failure"}
 	}
@@ -44,7 +51,7 @@ func (f *fakeProvider) Complete(_ context.Context, _ provider.CompletionRequest)
 
 func TestRetryableFailureEventuallySucceeds(t *testing.T) {
 	fake := &fakeProvider{failFirst: 2, status: http.StatusServiceUnavailable}
-	s := newStack(t, fake)
+	s := newStack(t, stackOptions{provider: fake})
 
 	id := s.submit(t, `{}`)
 	j := s.waitForState(t, id, job.StateSucceeded)
@@ -56,7 +63,7 @@ func TestRetryableFailureEventuallySucceeds(t *testing.T) {
 
 func TestNonRetryableErrorFailsImmediately(t *testing.T) {
 	fake := &fakeProvider{failFirst: -1, status: http.StatusBadRequest}
-	s := newStack(t, fake)
+	s := newStack(t, stackOptions{provider: fake})
 
 	id := s.submit(t, `{}`)
 	j := s.waitForState(t, id, job.StateDead)
@@ -68,7 +75,7 @@ func TestNonRetryableErrorFailsImmediately(t *testing.T) {
 
 func TestExhaustedAttemptsGoToDLQ(t *testing.T) {
 	fake := &fakeProvider{failFirst: -1, status: http.StatusInternalServerError}
-	s := newStack(t, fake)
+	s := newStack(t, stackOptions{provider: fake})
 
 	id := s.submit(t, `{"max_attempts": 3}`)
 	j := s.waitForState(t, id, job.StateDead)
@@ -102,7 +109,7 @@ func TestExhaustedAttemptsGoToDLQ(t *testing.T) {
 }
 
 func TestDelayedJobWaitsForRunAt(t *testing.T) {
-	s := newStack(t, nil)
+	s := newStack(t, stackOptions{})
 
 	runAt := time.Now().Add(1500 * time.Millisecond)
 	id := s.submit(t, `{"run_at": "`+runAt.Format(time.RFC3339Nano)+`"}`)
@@ -125,7 +132,7 @@ func TestDelayedJobWaitsForRunAt(t *testing.T) {
 
 func TestCancelScheduledJob(t *testing.T) {
 	fake := &fakeProvider{}
-	s := newStack(t, fake)
+	s := newStack(t, stackOptions{provider: fake})
 
 	id := s.submit(t, `{"run_at": "`+time.Now().Add(time.Second).Format(time.RFC3339Nano)+`"}`)
 
