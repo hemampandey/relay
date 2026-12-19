@@ -23,6 +23,11 @@ const (
 	maxBodyBytes = 1 << 20 // 1 MiB
 	// dlqPageSize is how many dead jobs GET /v1/dlq returns at most.
 	dlqPageSize = 100
+	// maxIdempotencyKeyLen bounds the Idempotency-Key header. Keys are
+	// stored and indexed, so an unbounded key would let a client bloat the
+	// database and its unique index. 255 fits any UUID or hash a client
+	// might reasonably use.
+	maxIdempotencyKeyLen = 255
 )
 
 // pinger is a one-method interface for readiness checks. Both *pgxpool.Pool
@@ -132,11 +137,10 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	// Idempotency-Key lets a client safely retry a submit (after a timeout,
 	// or a double-click) without creating a second job.
 	nj.IdempotencyKey = r.Header.Get("Idempotency-Key")
-	// TODO(me): reject an Idempotency-Key longer than 255 characters with a
-	// 400 "Idempotency-Key must be at most 255 characters". Put the limit in
-	// a constant next to maxBodyBytes, and add a case to TestSubmitRejectsBadJSON's
-	// neighbour in api_test.go (a request with a 256-character key -> 400).
-	// Hint: strings.Repeat("k", 256) builds a long test key.
+	if len(nj.IdempotencyKey) > maxIdempotencyKeyLen {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("Idempotency-Key must be at most %d characters", maxIdempotencyKeyLen))
+		return
+	}
 
 	j, created, err := s.repo.Create(r.Context(), nj)
 	if err != nil {

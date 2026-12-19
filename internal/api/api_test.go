@@ -64,6 +64,23 @@ func TestAPIKeyRequired(t *testing.T) {
 	}
 }
 
+func TestSubmitRejectsLongIdempotencyKey(t *testing.T) {
+	t.Parallel()
+
+	body := `{"type":"llm.completion","provider":"mock","payload":{"model":"small","prompt":"hi"}}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", strings.NewReader(body))
+	req.Header.Set("X-API-Key", "secret-key")
+	// One character over the limit. The request is otherwise valid, so the
+	// 400 can only come from the key-length check. The test server has no
+	// database, so a key that passed the check would crash with a 500.
+	req.Header.Set("Idempotency-Key", strings.Repeat("k", maxIdempotencyKeyLen+1))
+	rec := httptest.NewRecorder()
+	newTestServer().ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "Idempotency-Key must be at most 255 characters")
+}
+
 func TestSubmitRejectsBadJSON(t *testing.T) {
 	t.Parallel()
 
