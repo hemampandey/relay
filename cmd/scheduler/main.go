@@ -1,4 +1,5 @@
-// Command scheduler re-queues jobs whose retry delay or run_at has passed.
+// Command scheduler promotes due jobs, reclaims jobs from dead workers, and
+// re-enqueues jobs that never reached a stream.
 package main
 
 import (
@@ -44,6 +45,13 @@ func run() error {
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
 	defer func() { _ = rdb.Close() }()
 
-	s := scheduler.New(job.NewRepository(pool), queue.New(rdb), cfg.SchedulerInterval, logger)
+	s := scheduler.New(scheduler.Config{
+		Repo:              job.NewRepository(pool),
+		Queue:             queue.New(rdb),
+		Interval:          cfg.SchedulerInterval,
+		VisibilityTimeout: cfg.VisibilityTimeout,
+		SweepAfter:        cfg.SweepAfter,
+		Logger:            logger,
+	})
 	return s.Run(ctx)
 }
