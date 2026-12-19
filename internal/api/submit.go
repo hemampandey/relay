@@ -16,9 +16,6 @@ const (
 	maxRunAtAhead      = 30 * 24 * time.Hour // run_at may be at most 30 days away
 )
 
-// knownProviders lists the providers a job may name. Phase 4 adds "openai".
-var knownProviders = map[string]bool{"mock": true}
-
 // submitRequest is the JSON body of POST /v1/jobs. The `json:"..."` struct
 // tags tell encoding/json which JSON key maps to which field.
 type submitRequest struct {
@@ -31,13 +28,13 @@ type submitRequest struct {
 }
 
 // validateSubmit checks a submit request and converts it into a job.NewJob.
-// It is a pure function (no database, no HTTP, and the current time is
-// passed in rather than read from the clock), so it is easy to unit-test.
-func validateSubmit(req submitRequest, now time.Time) (job.NewJob, error) {
+// It is a pure function (no database, no HTTP, and the current time and the
+// enabled providers are passed in), so it is easy to unit-test.
+func validateSubmit(req submitRequest, now time.Time, providers map[string]bool) (job.NewJob, error) {
 	if req.Type != job.TypeLLMCompletion {
 		return job.NewJob{}, fmt.Errorf("type must be %q", job.TypeLLMCompletion)
 	}
-	if !knownProviders[req.Provider] {
+	if !providers[req.Provider] {
 		return job.NewJob{}, fmt.Errorf("unknown provider %q", req.Provider)
 	}
 

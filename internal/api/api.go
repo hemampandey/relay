@@ -41,26 +41,37 @@ type pinger interface {
 // Server holds the API's dependencies. Handlers are methods on Server, so
 // they reach the repository and queue through s instead of global variables.
 type Server struct {
-	repo   *job.Repository
-	queue  *queue.Queue
-	db     pinger
-	keys   []config.APIKey
-	logger *slog.Logger
+	repo      *job.Repository
+	queue     *queue.Queue
+	db        pinger
+	keys      []config.APIKey
+	providers map[string]bool
+	logger    *slog.Logger
 }
 
 // Deps lists everything New needs. A struct keeps the call site readable
 // as the list grows.
 type Deps struct {
-	Repo   *job.Repository
-	Queue  *queue.Queue
-	DB     pinger
-	Keys   []config.APIKey
-	Logger *slog.Logger
+	Repo  *job.Repository
+	Queue *queue.Queue
+	DB    pinger
+	Keys  []config.APIKey
+	// Providers lists the provider names jobs may use, e.g. ["mock"].
+	// Empty means just "mock".
+	Providers []string
+	Logger    *slog.Logger
 }
 
 // New returns a Server built from its dependencies.
 func New(d Deps) *Server {
-	return &Server{repo: d.Repo, queue: d.Queue, db: d.DB, keys: d.Keys, logger: d.Logger}
+	if len(d.Providers) == 0 {
+		d.Providers = []string{"mock"}
+	}
+	providers := make(map[string]bool, len(d.Providers))
+	for _, p := range d.Providers {
+		providers[p] = true
+	}
+	return &Server{repo: d.Repo, queue: d.Queue, db: d.DB, keys: d.Keys, providers: providers, logger: d.Logger}
 }
 
 // Routes returns the HTTP handler with every route registered.
@@ -127,7 +138,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nj, err := validateSubmit(req, time.Now())
+	nj, err := validateSubmit(req, time.Now(), s.providers)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return

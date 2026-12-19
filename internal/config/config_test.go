@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/hemampandey/relay/internal/cost"
 )
 
 // lookupFrom turns a map into a LookupFunc, so each test case can describe
@@ -15,6 +17,18 @@ func lookupFrom(env map[string]string) LookupFunc {
 		v, ok := env[key]
 		return v, ok
 	}
+}
+
+// withPrice returns a copy of t with one extra model priced.
+func withPrice(t cost.Table, model string, p cost.Price) cost.Table {
+	t[model] = p // DefaultTable returns a fresh map, so this is safe
+	return t
+}
+
+func TestProviders(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"mock"}, Config{}.Providers())
+	require.Equal(t, []string{"mock", "openai"}, Config{OpenAIAPIKey: "sk"}.Providers())
 }
 
 func TestLoad(t *testing.T) {
@@ -34,39 +48,48 @@ func TestLoad(t *testing.T) {
 			name: "defaults applied when only required vars are set",
 			env:  map[string]string{"RELAY_DATABASE_URL": dbURL},
 			want: Config{
-				HTTPAddr:          ":8080",
-				DatabaseURL:       dbURL,
-				RedisAddr:         "localhost:6379",
-				LogLevel:          slog.LevelInfo,
-				MockLLMURL:        "http://localhost:9000",
-				WorkerConcurrency: 4,
-				ProviderTimeout:   90 * time.Second,
-				RetryBase:         time.Second,
-				RetryCap:          5 * time.Minute,
-				SchedulerInterval: 500 * time.Millisecond,
-				VisibilityTimeout: 2 * time.Minute,
-				SweepAfter:        10 * time.Minute,
-				ShutdownTimeout:   30 * time.Second,
+				HTTPAddr:           ":8080",
+				DatabaseURL:        dbURL,
+				RedisAddr:          "localhost:6379",
+				LogLevel:           slog.LevelInfo,
+				MockLLMURL:         "http://localhost:9000",
+				WorkerConcurrency:  4,
+				ProviderTimeout:    90 * time.Second,
+				RetryBase:          time.Second,
+				RetryCap:           5 * time.Minute,
+				SchedulerInterval:  500 * time.Millisecond,
+				VisibilityTimeout:  2 * time.Minute,
+				SweepAfter:         10 * time.Minute,
+				ShutdownTimeout:    30 * time.Second,
+				RateLimits:         map[string]RateLimit{},
+				OutputTokenReserve: 256,
+				Prices:             cost.DefaultTable(),
+				OpenAIBaseURL:      "https://api.openai.com/v1",
 			},
 		},
 		{
 			name: "every value overridden",
 			env: map[string]string{
-				"RELAY_HTTP_ADDR":          ":9090",
-				"RELAY_DATABASE_URL":       dbURL,
-				"RELAY_REDIS_ADDR":         "redis:6379",
-				"RELAY_LOG_LEVEL":          "debug",
-				"RELAY_API_KEYS":           "alice:s1, bob:s2",
-				"RELAY_MOCKLLM_URL":        "http://mockllm:9000",
-				"RELAY_WORKER_NAME":        "worker-a",
-				"RELAY_WORKER_CONCURRENCY": "8",
-				"RELAY_PROVIDER_TIMEOUT":   "30s",
-				"RELAY_RETRY_BASE":         "2s",
-				"RELAY_RETRY_CAP":          "1m",
-				"RELAY_SCHEDULER_INTERVAL": "1s",
-				"RELAY_VISIBILITY_TIMEOUT": "1m",
-				"RELAY_SWEEP_AFTER":        "5m",
-				"RELAY_SHUTDOWN_TIMEOUT":   "20s",
+				"RELAY_HTTP_ADDR":            ":9090",
+				"RELAY_DATABASE_URL":         dbURL,
+				"RELAY_REDIS_ADDR":           "redis:6379",
+				"RELAY_LOG_LEVEL":            "debug",
+				"RELAY_API_KEYS":             "alice:s1, bob:s2",
+				"RELAY_MOCKLLM_URL":          "http://mockllm:9000",
+				"RELAY_WORKER_NAME":          "worker-a",
+				"RELAY_WORKER_CONCURRENCY":   "8",
+				"RELAY_PROVIDER_TIMEOUT":     "30s",
+				"RELAY_RETRY_BASE":           "2s",
+				"RELAY_RETRY_CAP":            "1m",
+				"RELAY_SCHEDULER_INTERVAL":   "1s",
+				"RELAY_VISIBILITY_TIMEOUT":   "1m",
+				"RELAY_SWEEP_AFTER":          "5m",
+				"RELAY_SHUTDOWN_TIMEOUT":     "20s",
+				"RELAY_RATE_LIMITS":          "mock:600:0, openai:500:200000",
+				"RELAY_OUTPUT_TOKEN_RESERVE": "100",
+				"RELAY_PRICES":               "gpt-x:0.15:0.60",
+				"RELAY_OPENAI_API_KEY":       "sk-test",
+				"RELAY_OPENAI_BASE_URL":      "http://localhost:1234/v1",
 			},
 			want: Config{
 				HTTPAddr:          ":9090",
@@ -84,6 +107,14 @@ func TestLoad(t *testing.T) {
 				VisibilityTimeout: time.Minute,
 				SweepAfter:        5 * time.Minute,
 				ShutdownTimeout:   20 * time.Second,
+				RateLimits: map[string]RateLimit{
+					"mock":   {RequestsPerMinute: 600},
+					"openai": {RequestsPerMinute: 500, TokensPerMinute: 200000},
+				},
+				OutputTokenReserve: 100,
+				Prices:             withPrice(cost.DefaultTable(), "gpt-x", cost.Price{InputPerMillion: 0.15, OutputPerMillion: 0.60}),
+				OpenAIAPIKey:       "sk-test",
+				OpenAIBaseURL:      "http://localhost:1234/v1",
 			},
 		},
 		{
@@ -133,6 +164,14 @@ func TestLoad(t *testing.T) {
 				"RELAY_RETRY_CAP":    "1s",
 			},
 			wantErr: "RELAY_RETRY_CAP",
+		},
+		{
+			name: "rate limit with missing field",
+			env: map[string]string{
+				"RELAY_DATABASE_URL": dbURL,
+				"RELAY_RATE_LIMITS":  "openai:500",
+			},
+			wantErr: "RELAY_RATE_LIMITS",
 		},
 	}
 

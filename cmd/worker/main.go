@@ -17,6 +17,7 @@ import (
 	"github.com/hemampandey/relay/internal/job"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/ratelimit"
 	"github.com/hemampandey/relay/internal/retry"
 	"github.com/hemampandey/relay/internal/worker"
 )
@@ -59,18 +60,32 @@ func run() error {
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
 	defer func() { _ = rdb.Close() }()
 
+	// No client-level HTTP timeout: each call gets its own deadline from ctx.
+	httpClient := &http.Client{}
+	providers := []provider.Provider{provider.NewMock(cfg.MockLLMURL, httpClient)}
+	if cfg.OpenAIAPIKey != "" {
+		providers = append(providers, provider.NewOpenAI(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, httpClient))
+	}
+
+	limits := make(map[string]ratelimit.Limit, len(cfg.RateLimits))
+	for name, l := range cfg.RateLimits {
+		limits[name] = ratelimit.Limit{RequestsPerMinute: l.RequestsPerMinute, TokensPerMinute: l.TokensPerMinute}
+	}
+
 	w := worker.New(worker.Config{
-		Name:              name,
-		Concurrency:       cfg.WorkerConcurrency,
-		ProviderTimeout:   cfg.ProviderTimeout,
-		VisibilityTimeout: cfg.VisibilityTimeout,
-		ShutdownTimeout:   cfg.ShutdownTimeout,
-		Retry:             retry.Policy{Base: cfg.RetryBase, Cap: cfg.RetryCap},
-		Repo:              job.NewRepository(pool),
-		Queue:             queue.New(rdb),
-		// No client-level timeout: each call gets its own deadline from ctx.
-		Providers: []provider.Provider{provider.NewMock(cfg.MockLLMURL, &http.Client{})},
-		Logger:    logger,
+		Name:               name,
+		Concurrency:        cfg.WorkerConcurrency,
+		ProviderTimeout:    cfg.ProviderTimeout,
+		VisibilityTimeout:  cfg.VisibilityTimeout,
+		ShutdownTimeout:    cfg.ShutdownTimeout,
+		Retry:              retry.Policy{Base: cfg.RetryBase, Cap: cfg.RetryCap},
+		Limiter:            ratelimit.New(rdb, limits, ratelimit.Config{}),
+		OutputTokenReserve: cfg.OutputTokenReserve,
+		Prices:             cfg.Prices,
+		Repo:               job.NewRepository(pool),
+		Queue:              queue.New(rdb),
+		Providers:          providers,
+		Logger:             logger,
 	})
 	return w.Run(ctx)
 }

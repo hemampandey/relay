@@ -56,7 +56,7 @@ func TestValidateSubmit(t *testing.T) {
 			req := valid()
 			tc.modify(&req)
 
-			nj, err := validateSubmit(req, now)
+			nj, err := validateSubmit(req, now, map[string]bool{"mock": true})
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return

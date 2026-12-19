@@ -59,11 +59,12 @@ func run() error {
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: api.New(api.Deps{
-			Repo:   job.NewRepository(pool),
-			Queue:  queue.New(rdb),
-			DB:     pool,
-			Keys:   cfg.APIKeys,
-			Logger: logger,
+			Repo:      job.NewRepository(pool),
+			Queue:     queue.New(rdb),
+			DB:        pool,
+			Keys:      cfg.APIKeys,
+			Providers: cfg.Providers(),
+			Logger:    logger,
 		}).Routes(),
 		// Without a header timeout, a client that sends headers very slowly
 		// can hold a connection open forever (Slowloris).

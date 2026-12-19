@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/hemampandey/relay/internal/cost"
 	"github.com/hemampandey/relay/internal/job"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/ratelimit"
 	"github.com/hemampandey/relay/internal/retry"
 )
 
@@ -39,6 +42,9 @@ type Worker struct {
 	heartbeatEvery  time.Duration
 	shutdownTimeout time.Duration
 	retry           retry.Policy
+	limiter         *ratelimit.Limiter
+	tokenReserve    int
+	prices          cost.Table
 	repo            *job.Repository
 	queue           *queue.Queue
 	providers       map[string]provider.Provider
@@ -59,10 +65,17 @@ type Config struct {
 	// shutdown signal before they are abandoned (and later reclaimed).
 	ShutdownTimeout time.Duration
 	Retry           retry.Policy // backoff between attempts
-	Repo            *job.Repository
-	Queue           *queue.Queue
-	Providers       []provider.Provider
-	Logger          *slog.Logger
+	// Limiter, if set, keeps calls under each provider's rate limits.
+	Limiter *ratelimit.Limiter
+	// OutputTokenReserve is the number of output tokens booked with the
+	// limiter per call, on top of the prompt's estimated tokens.
+	OutputTokenReserve int
+	// Prices turns each successful call's token counts into cost_usd.
+	Prices    cost.Table
+	Repo      *job.Repository
+	Queue     *queue.Queue
+	Providers []provider.Provider
+	Logger    *slog.Logger
 }
 
 // New returns a Worker built from cfg.
@@ -78,6 +91,9 @@ func New(cfg Config) *Worker {
 		heartbeatEvery:  cfg.VisibilityTimeout / 4,
 		shutdownTimeout: cfg.ShutdownTimeout,
 		retry:           cfg.Retry,
+		limiter:         cfg.Limiter,
+		tokenReserve:    cfg.OutputTokenReserve,
+		prices:          cfg.Prices,
 		repo:            cfg.Repo,
 		queue:           cfg.Queue,
 		providers:       providers,
@@ -196,7 +212,7 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 		w.heartbeat(runCtx, cancelRun, m, log)
 	}()
 
-	resp, runErr := w.run(runCtx, j)
+	resp, costUSD, runErr := w.run(runCtx, j, log)
 
 	cancelRun(nil)  // stop the heartbeat...
 	<-heartbeatDone // ...and wait until it has really stopped
@@ -225,7 +241,7 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 
 	if runErr == nil {
 		result, _ := json.Marshal(job.CompletionResult{Text: resp.Text})
-		err = w.repo.MarkSucceeded(saveCtx, j.ID, j.Attempt, result, resp.TokensIn, resp.TokensOut)
+		err = w.repo.MarkSucceeded(saveCtx, j.ID, j.Attempt, result, resp.TokensIn, resp.TokensOut, costUSD)
 	} else {
 		err = w.fail(saveCtx, j, runErr, log)
 	}
@@ -241,7 +257,7 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 		log.Error("save job outcome failed", "error", err)
 		return
 	case runErr == nil:
-		log.Info("job succeeded")
+		log.Info("job succeeded", "tokens_in", resp.TokensIn, "tokens_out", resp.TokensOut, "cost_usd", costUSD)
 	}
 	w.ack(saveCtx, m, log)
 }
@@ -313,32 +329,87 @@ func (w *Worker) fail(ctx context.Context, j job.Job, runErr error, log *slog.Lo
 	return nil
 }
 
-// run calls the job's provider with a per-call timeout.
-func (w *Worker) run(ctx context.Context, j job.Job) (provider.CompletionResponse, error) {
+// run calls the job's provider: wait for rate-limit capacity, make the call
+// with a timeout, report the outcome to the adaptive limiter, and price it.
+func (w *Worker) run(ctx context.Context, j job.Job, log *slog.Logger) (provider.CompletionResponse, float64, error) {
 	// These two failures can never fix themselves, so they are marked
 	// Permanent: retrying would only waste attempts.
 	p, ok := w.providers[j.Provider]
 	if !ok {
-		return provider.CompletionResponse{}, retry.Permanent(fmt.Errorf("no provider named %q", j.Provider))
+		return provider.CompletionResponse{}, 0, retry.Permanent(fmt.Errorf("no provider named %q", j.Provider))
 	}
 
 	var payload job.CompletionPayload
 	if err := json.Unmarshal(j.Payload, &payload); err != nil {
-		return provider.CompletionResponse{}, retry.Permanent(fmt.Errorf("decode payload: %w", err))
+		return provider.CompletionResponse{}, 0, retry.Permanent(fmt.Errorf("decode payload: %w", err))
+	}
+
+	if w.limiter != nil {
+		// Book the prompt's estimated tokens plus a reserve for the reply.
+		// We wait for capacity rather than call anyway or drop the job.
+		need := estimateTokens(payload.Prompt) + w.tokenReserve
+		waited, err := w.limiter.Wait(ctx, p.Name(), need)
+		if err != nil {
+			return provider.CompletionResponse{}, 0, err
+		}
+		if waited > 100*time.Millisecond {
+			log.Info("waited for rate limit", "provider", p.Name(), "waited", waited.String())
+		}
 	}
 
 	// The child context is cancelled after providerTimeout OR when ctx is
 	// cancelled, whichever comes first. Contexts form a tree: cancelling a
-	// parent cancels every child.
+	// parent cancels every child. The timeout starts only after the rate
+	// limit wait, so waiting in line doesn't eat into the call's time.
 	callCtx, cancel := context.WithTimeout(ctx, w.providerTimeout)
 	defer cancel()
 
-	return p.Complete(callCtx, provider.CompletionRequest{
+	resp, err := p.Complete(callCtx, provider.CompletionRequest{
 		// Unique per attempt, so a re-run after a crash is distinguishable.
 		RequestID: fmt.Sprintf("%s:%d", j.ID, j.Attempt),
 		Model:     payload.Model,
 		Prompt:    payload.Prompt,
 	})
+	w.adapt(ctx, p.Name(), err, log)
+	if err != nil {
+		return provider.CompletionResponse{}, 0, err
+	}
+
+	costUSD, priced := w.prices.Calculate(payload.Model, resp.TokensIn, resp.TokensOut)
+	// TODO(me): if `priced` is false, the model is missing from the price
+	// table and this job's cost is silently recorded as $0. Log a warning
+	// (log.Warn) naming the model, so an operator notices and adds a price
+	// with RELAY_PRICES. Then delete the `_ = priced` line below.
+	_ = priced
+	return resp, costUSD, nil
+}
+
+// adapt feeds a call's outcome back to the adaptive limiter (AIMD): a 429
+// halves the provider's rate, a success nudges it back up.
+func (w *Worker) adapt(ctx context.Context, providerName string, callErr error, log *slog.Logger) {
+	if w.limiter == nil {
+		return
+	}
+	var se *provider.StatusError
+	switch {
+	case callErr == nil:
+		if _, err := w.limiter.OnSuccess(ctx, providerName); err != nil {
+			log.Warn("rate limit feedback failed", "error", err)
+		}
+	case errors.As(callErr, &se) && se.StatusCode == http.StatusTooManyRequests:
+		factor, err := w.limiter.OnRateLimited(ctx, providerName)
+		if err != nil {
+			log.Warn("rate limit feedback failed", "error", err)
+			return
+		}
+		log.Warn("provider returned 429; slowing down", "provider", providerName, "rate_factor", factor)
+	}
+}
+
+// estimateTokens uses the rule of thumb that one token is about four
+// characters of English text, rounding up.
+func estimateTokens(s string) int {
+	return (len(s) + 3) / 4
 }
 
 func (w *Worker) ack(ctx context.Context, m queue.Message, log *slog.Logger) {

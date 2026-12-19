@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hemampandey/relay/internal/cost"
 )
 
 // Config holds every setting a Relay process needs. Each binary uses only
@@ -55,6 +57,37 @@ type Config struct {
 	// ShutdownTimeout is how long a worker lets in-flight jobs finish after
 	// SIGTERM, and how long the API lets open requests finish.
 	ShutdownTimeout time.Duration
+
+	// RateLimits are per-provider limits shared by all workers. A provider
+	// that isn't listed is not limited.
+	RateLimits map[string]RateLimit
+	// OutputTokenReserve is how many output tokens the rate limiter books
+	// for each call, since the real number is only known afterwards.
+	OutputTokenReserve int
+	// Prices maps model names to their cost per million tokens.
+	Prices cost.Table
+
+	// OpenAIAPIKey enables the OpenAI provider when set. It is a secret:
+	// never log it.
+	OpenAIAPIKey string
+	// OpenAIBaseURL lets the OpenAI provider point at any compatible server.
+	OpenAIBaseURL string
+}
+
+// RateLimit is one provider's limit. 0 means "unlimited" for that dimension.
+type RateLimit struct {
+	RequestsPerMinute float64
+	TokensPerMinute   float64
+}
+
+// Providers lists the LLM providers this deployment can use. The mock is
+// always available; OpenAI only when an API key is configured.
+func (c Config) Providers() []string {
+	p := []string{"mock"}
+	if c.OpenAIAPIKey != "" {
+		p = append(p, "openai")
+	}
+	return p
 }
 
 // APIKey pairs a public client identifier with its secret key. Only the ID
@@ -133,6 +166,27 @@ func Load(lookup LookupFunc) (Config, error) {
 		return Config{}, errors.New("RELAY_RETRY_CAP must not be smaller than RELAY_RETRY_BASE")
 	}
 
+	limits, err := parseRateLimits(getOr(lookup, "RELAY_RATE_LIMITS", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("parse RELAY_RATE_LIMITS: %w", err)
+	}
+	cfg.RateLimits = limits
+
+	reserve, err := strconv.Atoi(getOr(lookup, "RELAY_OUTPUT_TOKEN_RESERVE", "256"))
+	if err != nil || reserve < 0 {
+		return Config{}, errors.New("RELAY_OUTPUT_TOKEN_RESERVE must be a non-negative integer")
+	}
+	cfg.OutputTokenReserve = reserve
+
+	prices, err := cost.ParseTable(cost.DefaultTable(), getOr(lookup, "RELAY_PRICES", ""))
+	if err != nil {
+		return Config{}, fmt.Errorf("parse RELAY_PRICES: %w", err)
+	}
+	cfg.Prices = prices
+
+	cfg.OpenAIAPIKey = getOr(lookup, "RELAY_OPENAI_API_KEY", "")
+	cfg.OpenAIBaseURL = getOr(lookup, "RELAY_OPENAI_BASE_URL", "https://api.openai.com/v1")
+
 	return cfg, nil
 }
 
@@ -151,6 +205,28 @@ func parseAPIKeys(s string) ([]APIKey, error) {
 		keys = append(keys, APIKey{ID: id, Secret: secret})
 	}
 	return keys, nil
+}
+
+// parseRateLimits parses "provider:rpm:tpm,provider:rpm:tpm",
+// e.g. "openai:500:200000". Use 0 for "no limit" in either position.
+func parseRateLimits(s string) (map[string]RateLimit, error) {
+	limits := map[string]RateLimit{}
+	if s == "" {
+		return limits, nil
+	}
+	for _, entry := range strings.Split(s, ",") {
+		parts := strings.Split(strings.TrimSpace(entry), ":")
+		if len(parts) != 3 || parts[0] == "" {
+			return nil, fmt.Errorf("entry %q must look like provider:requests_per_minute:tokens_per_minute", entry)
+		}
+		rpm, errR := strconv.ParseFloat(parts[1], 64)
+		tpm, errT := strconv.ParseFloat(parts[2], 64)
+		if errR != nil || errT != nil || rpm < 0 || tpm < 0 {
+			return nil, fmt.Errorf("entry %q must use non-negative numbers", entry)
+		}
+		limits[parts[0]] = RateLimit{RequestsPerMinute: rpm, TokensPerMinute: tpm}
+	}
+	return limits, nil
 }
 
 // getOr returns the value of key, or def if the variable is unset or empty.

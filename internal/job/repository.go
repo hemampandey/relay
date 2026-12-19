@@ -139,13 +139,13 @@ func (r *Repository) MarkRunning(ctx context.Context, id string) (Job, error) {
 // The update only applies while the job is still running *that* attempt.
 // A slow worker whose attempt was superseded gets ErrStaleAttempt instead
 // of overwriting the newer result.
-func (r *Repository) MarkSucceeded(ctx context.Context, id string, attempt int, result json.RawMessage, tokensIn, tokensOut int) error {
+func (r *Repository) MarkSucceeded(ctx context.Context, id string, attempt int, result json.RawMessage, tokensIn, tokensOut int, costUSD float64) error {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE jobs
 		SET state = 'succeeded', result = $3, tokens_in = $4, tokens_out = $5,
-		    last_error = NULL, finished_at = now()
+		    cost_usd = $6, last_error = NULL, finished_at = now()
 		WHERE id = $1 AND state = 'running' AND attempt = $2`,
-		id, attempt, result, tokensIn, tokensOut)
+		id, attempt, result, tokensIn, tokensOut, costUSD)
 	if err != nil {
 		return fmt.Errorf("mark job %s succeeded: %w", id, err)
 	}
