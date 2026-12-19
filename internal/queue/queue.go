@@ -147,6 +147,63 @@ func (q *Queue) Ack(ctx context.Context, m Message) error {
 	return nil
 }
 
+// reclaimConsumer is the consumer name that reclaimed messages are moved to
+// while the scheduler decides what to do with them.
+const reclaimConsumer = "reclaimer"
+
+// Reclaim takes over messages that a consumer received but has not
+// acknowledged for at least minIdle (XAUTOCLAIM). Those belong to workers
+// that crashed, were killed, or froze. It returns at most `count` messages
+// per stream.
+//
+// "Idle" is the time since the message was last delivered or claimed.
+// Heartbeat resets it, so a healthy worker's long-running job is never
+// reclaimed, however long it takes.
+func (q *Queue) Reclaim(ctx context.Context, minIdle time.Duration, count int64) ([]Message, error) {
+	var msgs []Message
+	for _, s := range streams {
+		// "0-0" starts from the oldest pending message, which is the most
+		// likely to be idle. The returned cursor is ignored: anything not
+		// reached this time is picked up on the next call.
+		res, _, err := q.rdb.XAutoClaim(ctx, &redis.XAutoClaimArgs{
+			Stream:   s,
+			Group:    GroupName,
+			Consumer: reclaimConsumer,
+			MinIdle:  minIdle,
+			Start:    "0-0",
+			Count:    count,
+		}).Result()
+		if err != nil {
+			return nil, fmt.Errorf("reclaim from %s: %w", s, err)
+		}
+		for _, m := range res {
+			jobID, _ := m.Values["job_id"].(string)
+			msgs = append(msgs, Message{Stream: s, ID: m.ID, JobID: jobID})
+		}
+	}
+	return msgs, nil
+}
+
+// Heartbeat tells Redis this consumer is still working on m, by resetting
+// the message's idle time to zero (XCLAIM ... JUSTID to ourselves).
+//
+// It returns false if the message is no longer pending, which means it was
+// already acknowledged elsewhere: the job was reclaimed and handled, and
+// the caller should stop working on it.
+func (q *Queue) Heartbeat(ctx context.Context, consumer string, m Message) (bool, error) {
+	ids, err := q.rdb.XClaimJustID(ctx, &redis.XClaimArgs{
+		Stream:   m.Stream,
+		Group:    GroupName,
+		Consumer: consumer,
+		MinIdle:  0,
+		Messages: []string{m.ID},
+	}).Result()
+	if err != nil {
+		return false, fmt.Errorf("heartbeat %s: %w", m.ID, err)
+	}
+	return len(ids) == 1, nil
+}
+
 // ScheduleAt adds a job to the delayed set, due at the given time (ZADD).
 // Adding the same job again just updates its due time.
 func (q *Queue) ScheduleAt(ctx context.Context, jobID string, at time.Time) error {
