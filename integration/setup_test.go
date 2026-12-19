@@ -26,6 +26,7 @@ import (
 
 	"github.com/hemampandey/relay/internal/api"
 	"github.com/hemampandey/relay/internal/config"
+	"github.com/hemampandey/relay/internal/cost"
 	"github.com/hemampandey/relay/internal/job"
 	"github.com/hemampandey/relay/internal/mockllm"
 	"github.com/hemampandey/relay/internal/provider"
@@ -62,6 +63,8 @@ type stackOptions struct {
 	// noWorker starts no worker, so a test can set up a scenario first and
 	// then call startWorker (or build one with newWorker) itself.
 	noWorker bool
+	// concurrency is how many jobs each worker runs at once (default 2).
+	concurrency int
 }
 
 // newStack starts Postgres and Redis containers, applies migrations, and
@@ -97,16 +100,7 @@ func newStack(t *testing.T, opts stackOptions) *stack {
 	applyMigrations(t, pool)
 
 	// --- Redis ---
-	rc, err := tcredis.Run(ctx, "redis:7-alpine")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = rc.Terminate(context.Background()) })
-
-	redisURL, err := rc.ConnectionString(ctx)
-	require.NoError(t, err)
-	redisOpts, err := redis.ParseURL(redisURL)
-	require.NoError(t, err)
-	rdb := redis.NewClient(redisOpts)
-	t.Cleanup(func() { _ = rdb.Close() })
+	rdb := newRedis(t)
 
 	repo := job.NewRepository(pool)
 	q := queue.New(rdb)
@@ -150,14 +144,19 @@ func newStack(t *testing.T, opts stackOptions) *stack {
 
 // newWorker builds (but does not start) a worker for this stack.
 func (s *stack) newWorker(name string, shutdownTimeout time.Duration) *worker.Worker {
+	concurrency := s.opts.concurrency
+	if concurrency == 0 {
+		concurrency = 2
+	}
 	return worker.New(worker.Config{
 		Name:              name,
-		Concurrency:       2,
+		Concurrency:       concurrency,
 		ProviderTimeout:   10 * time.Second,
 		VisibilityTimeout: s.opts.visibilityTimeout,
 		ShutdownTimeout:   shutdownTimeout,
 		// Tiny delays so retry tests finish in milliseconds, not minutes.
 		Retry:     retry.Policy{Base: 10 * time.Millisecond, Cap: 50 * time.Millisecond},
+		Prices:    cost.DefaultTable(),
 		Repo:      s.repo,
 		Queue:     s.queue,
 		Providers: []provider.Provider{s.prov},
@@ -169,6 +168,23 @@ func (s *stack) newWorker(name string, shutdownTimeout time.Duration) *worker.Wo
 func (s *stack) startWorker(t *testing.T, name string) {
 	t.Helper()
 	runInBackground(t, t.Context(), s.newWorker(name, 5*time.Second).Run)
+}
+
+// newRedis starts a Redis container and returns a client for it.
+func newRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	ctx := t.Context()
+	rc, err := tcredis.Run(ctx, "redis:7-alpine")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rc.Terminate(context.Background()) })
+
+	redisURL, err := rc.ConnectionString(ctx)
+	require.NoError(t, err)
+	opts, err := redis.ParseURL(redisURL)
+	require.NoError(t, err)
+	rdb := redis.NewClient(opts)
+	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb
 }
 
 // runInBackground starts run in its own goroutine and, when the test ends,
