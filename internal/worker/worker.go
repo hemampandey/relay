@@ -16,16 +16,28 @@ import (
 	"github.com/hemampandey/relay/internal/retry"
 )
 
-// readBlock is how long one XREADGROUP call waits for a message before
-// returning empty-handed. It also bounds how long a loop takes to notice
-// that it should stop.
-const readBlock = 2 * time.Second
+const (
+	// readBlock is how long one XREADGROUP call waits for a message before
+	// returning empty-handed. It also bounds how long a loop takes to
+	// notice that it should stop.
+	readBlock = 2 * time.Second
+
+	// saveTimeout bounds how long saving a job's outcome may take. Saving
+	// uses its own context (see handle), so it needs its own limit.
+	saveTimeout = 5 * time.Second
+)
+
+// errLeaseLost is the "cause" attached when the heartbeat discovers that
+// another process has taken over this job's message.
+var errLeaseLost = errors.New("lost ownership of the message")
 
 // Worker runs jobs from the queue.
 type Worker struct {
 	name            string
 	concurrency     int
 	providerTimeout time.Duration
+	heartbeatEvery  time.Duration
+	shutdownTimeout time.Duration
 	retry           retry.Policy
 	repo            *job.Repository
 	queue           *queue.Queue
@@ -38,6 +50,14 @@ type Config struct {
 	Name            string // unique consumer name in the Redis group
 	Concurrency     int    // jobs this process runs at the same time
 	ProviderTimeout time.Duration
+	// VisibilityTimeout is how long a message may go without a heartbeat
+	// before the scheduler assumes this worker is dead and reclaims it.
+	// The worker heartbeats four times per timeout, so a couple of slow
+	// heartbeats in a row don't cause a false alarm.
+	VisibilityTimeout time.Duration
+	// ShutdownTimeout is how long in-flight jobs get to finish after a
+	// shutdown signal before they are abandoned (and later reclaimed).
+	ShutdownTimeout time.Duration
 	Retry           retry.Policy // backoff between attempts
 	Repo            *job.Repository
 	Queue           *queue.Queue
@@ -55,6 +75,8 @@ func New(cfg Config) *Worker {
 		name:            cfg.Name,
 		concurrency:     cfg.Concurrency,
 		providerTimeout: cfg.ProviderTimeout,
+		heartbeatEvery:  cfg.VisibilityTimeout / 4,
+		shutdownTimeout: cfg.ShutdownTimeout,
 		retry:           cfg.Retry,
 		repo:            cfg.Repo,
 		queue:           cfg.Queue,
@@ -63,8 +85,12 @@ func New(cfg Config) *Worker {
 	}
 }
 
-// Run processes jobs until ctx is cancelled, then waits for the loops to
-// return.
+// Run processes jobs until ctx is cancelled, then shuts down gracefully:
+//
+//  1. Stop reading new messages immediately.
+//  2. Let jobs already running finish, for up to ShutdownTimeout.
+//  3. If time runs out, cancel them. Their messages stay unacknowledged,
+//     so the scheduler reclaims them and another worker runs them.
 //
 // It starts `concurrency` goroutines. A goroutine is a function running
 // concurrently with the rest of the program; it costs a few KB of memory,
@@ -73,37 +99,63 @@ func (w *Worker) Run(ctx context.Context) error {
 	if err := w.queue.EnsureGroup(ctx); err != nil {
 		return err
 	}
-	w.logger.Info("worker started", "concurrency", w.concurrency)
+	w.logger.Info("worker started", "concurrency", w.concurrency, "heartbeat_every", w.heartbeatEvery.String())
+
+	// Two contexts with different lifetimes:
+	//   - ctx ("stop reading") is cancelled the moment a signal arrives.
+	//   - jobCtx ("stop working") is cancelled only if the deadline passes.
+	// context.WithoutCancel(ctx) makes a context that keeps ctx's values
+	// but is NOT cancelled when ctx is, so jobs outlive the signal.
+	jobCtx, cancelJobs := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelJobs()
 
 	// A WaitGroup counts running goroutines. wg.Go starts a goroutine and
 	// adds it to the count; wg.Wait blocks until every one has returned.
-	// Without it, Run would return while loops were still mid-job.
 	var wg sync.WaitGroup
 	for range w.concurrency {
-		wg.Go(func() { w.loop(ctx) })
+		wg.Go(func() { w.loop(ctx, jobCtx) })
 	}
-	wg.Wait()
 
-	w.logger.Info("worker stopped")
+	<-ctx.Done() // receiving from Done() blocks until the signal arrives
+	w.logger.Info("shutting down: finishing in-flight jobs", "deadline", w.shutdownTimeout.String())
+
+	// wg.Wait has no timeout of its own, so run it in a goroutine that
+	// closes `finished` when it returns. Closing a channel wakes up every
+	// receiver, which lets the select below race it against a timer.
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+
+	select {
+	case <-finished:
+		w.logger.Info("worker stopped cleanly")
+	case <-time.After(w.shutdownTimeout):
+		w.logger.Warn("shutdown deadline reached; abandoning in-flight jobs for reclaiming")
+		cancelJobs()
+		<-finished
+	}
 	return nil
 }
 
-// loop reads and handles messages until ctx is cancelled.
-func (w *Worker) loop(ctx context.Context) {
-	// ctx.Err() becomes non-nil once the context is cancelled (e.g. the
-	// process received SIGTERM), which ends the loop.
-	for ctx.Err() == nil {
-		msgs, err := w.queue.Read(ctx, w.name, 1, readBlock)
+// loop reads messages until stopCtx is cancelled, running each job with
+// jobCtx.
+func (w *Worker) loop(stopCtx, jobCtx context.Context) {
+	for stopCtx.Err() == nil {
+		msgs, err := w.queue.Read(stopCtx, w.name, 1, readBlock)
 		if err != nil {
-			if ctx.Err() != nil {
+			if stopCtx.Err() != nil {
 				return
 			}
 			w.logger.Error("read from queue failed", "error", err)
-			sleep(ctx, time.Second) // don't spin if Redis is down
+			sleep(stopCtx, time.Second) // don't spin if Redis is down
 			continue
 		}
+		// Even if a stop signal arrived during the read, these messages are
+		// already ours, so handle them rather than leave them to be reclaimed.
 		for _, m := range msgs {
-			w.handle(ctx, m)
+			w.handle(jobCtx, m)
 		}
 	}
 }
@@ -112,8 +164,8 @@ func (w *Worker) loop(ctx context.Context) {
 //
 // Delivery is at-least-once: the message is acknowledged only AFTER the
 // job's final state is saved. If this process crashes anywhere before the
-// XACK, the message stays pending in Redis and (from Phase 3) is reclaimed
-// by another worker, so the job may run twice but is never lost.
+// XACK, the message stays pending in Redis and the scheduler reclaims it
+// for another worker, so the job may run twice but is never lost.
 func (w *Worker) handle(ctx context.Context, m queue.Message) {
 	log := w.logger.With("job_id", m.JobID)
 
@@ -127,35 +179,61 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 		return
 	case err != nil:
 		// Database trouble. Leave the message unacknowledged so the job
-		// is retried later rather than lost.
+		// is reclaimed later rather than lost.
 		log.Error("claim job failed", "error", err)
 		return
 	}
 	log = log.With("attempt", j.Attempt)
 	log.Info("job started")
 
-	resp, runErr := w.run(ctx, j)
+	// runCtx is cancelled when the job is done, or early if the heartbeat
+	// finds we've lost the message. WithCancelCause lets the canceller
+	// record WHY, which we read back below with context.Cause.
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		w.heartbeat(runCtx, cancelRun, m, log)
+	}()
 
-	if ctx.Err() != nil {
-		// We are shutting down and the call was cut short. That is not the
-		// job's fault, so don't record a failure. Leave the message
-		// unacknowledged for another worker to pick up.
-		// (Phase 3: reclaiming must also handle jobs left in "running".)
-		log.Warn("shutdown interrupted job; leaving it unacknowledged")
-		return
+	resp, runErr := w.run(runCtx, j)
+
+	cancelRun(nil)  // stop the heartbeat...
+	<-heartbeatDone // ...and wait until it has really stopped
+
+	if runErr != nil {
+		if errors.Is(context.Cause(runCtx), errLeaseLost) {
+			// Someone else owns this job now. Don't record anything; the
+			// message isn't ours to acknowledge either.
+			log.Warn("abandoning job: message was reclaimed by another process")
+			return
+		}
+		if ctx.Err() != nil {
+			// The shutdown deadline cut the call short. That's not the
+			// job's fault, so record nothing and leave the message
+			// unacknowledged for reclaiming.
+			log.Warn("shutdown interrupted job; leaving it for reclaiming")
+			return
+		}
 	}
+
+	// Save the outcome with a context that ignores shutdown: a result we
+	// already paid for must not be thrown away just because the deadline
+	// passed a moment later. It gets its own short timeout instead.
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancelSave()
 
 	if runErr == nil {
 		result, _ := json.Marshal(job.CompletionResult{Text: resp.Text})
-		err = w.repo.MarkSucceeded(ctx, j.ID, j.Attempt, result, resp.TokensIn, resp.TokensOut)
+		err = w.repo.MarkSucceeded(saveCtx, j.ID, j.Attempt, result, resp.TokensIn, resp.TokensOut)
 	} else {
-		err = w.fail(ctx, j, runErr, log)
+		err = w.fail(saveCtx, j, runErr, log)
 	}
 
 	switch {
 	case errors.Is(err, job.ErrStaleAttempt):
-		// A newer attempt owns this job now; our result was rightly
-		// discarded. Acknowledge so this delivery isn't processed again.
+		// A newer attempt owns this job now (it was reclaimed while we
+		// worked); our result was rightly discarded.
 		log.Warn("result discarded: attempt is stale")
 	case err != nil:
 		// Couldn't save the outcome. Don't ACK: leaving the message pending
@@ -165,7 +243,35 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 	case runErr == nil:
 		log.Info("job succeeded")
 	}
-	w.ack(ctx, m, log)
+	w.ack(saveCtx, m, log)
+}
+
+// heartbeat resets the message's idle time every heartbeatEvery until ctx
+// is cancelled. If it finds the message is no longer ours, it cancels the
+// job with errLeaseLost so we stop spending tokens on it.
+func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, m queue.Message, log *slog.Logger) {
+	ticker := time.NewTicker(w.heartbeatEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			owned, err := w.queue.Heartbeat(ctx, w.name, m)
+			if err != nil {
+				// One failed heartbeat isn't fatal: there are four per
+				// visibility timeout. Keep working and try again.
+				if ctx.Err() == nil {
+					log.Warn("heartbeat failed", "error", err)
+				}
+				continue
+			}
+			if !owned {
+				cancel(errLeaseLost)
+				return
+			}
+		}
+	}
 }
 
 // fail decides what happens after a failed attempt: retry later, or give
@@ -181,10 +287,14 @@ func (w *Worker) fail(ctx context.Context, j job.Job, runErr error, log *slog.Lo
 
 		// Order matters. Add to the delayed set FIRST, then update Postgres.
 		// If we crash in between, the job is still "running" with its
-		// message unacknowledged, so it gets reclaimed (Phase 3). The
-		// scheduler finds a delayed-set entry for a job that isn't
-		// "retrying" and simply drops it. The opposite order could leave a
-		// job "retrying" in Postgres with nothing that will ever re-queue it.
+		// message unacknowledged, so it gets reclaimed; the leftover entry
+		// is harmless (at worst a duplicate message, which is skipped).
+		// The opposite order could leave a job "retrying" in Postgres with
+		// nothing that will ever re-queue it.
+		//
+		// The scheduler may see the new entry before MarkRetrying below has
+		// run, while the job still says "running". It therefore never drops
+		// an entry for a running job (see scheduler.promote).
 		if err := w.queue.ScheduleAt(ctx, j.ID, runAt); err != nil {
 			return err
 		}
@@ -233,8 +343,8 @@ func (w *Worker) run(ctx context.Context, j job.Job) (provider.CompletionRespons
 
 func (w *Worker) ack(ctx context.Context, m queue.Message, log *slog.Logger) {
 	if err := w.queue.Ack(ctx, m); err != nil {
-		// Harmless for correctness: the job's state is already final, so a
-		// redelivery will be skipped by MarkRunning's state check.
+		// Harmless for correctness: the job's state is already final, so
+		// the reclaimer will find it finished and just acknowledge it.
 		log.Error("ack failed", "error", err)
 	}
 }
