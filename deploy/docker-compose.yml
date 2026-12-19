@@ -14,6 +14,9 @@ x-relay-env: &relay-env
   RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
   RELAY_VISIBILITY_TIMEOUT: ${RELAY_VISIBILITY_TIMEOUT:-2m}
   RELAY_SHUTDOWN_TIMEOUT: ${RELAY_SHUTDOWN_TIMEOUT:-30s}
+  # Empty unless you export it: enables the OpenAI provider. The API only
+  # uses it to know "openai" is allowed; workers use it to call OpenAI.
+  RELAY_OPENAI_API_KEY: ${RELAY_OPENAI_API_KEY:-}
 
 services:
   postgres:
@@ -74,6 +77,8 @@ services:
       MOCK_429_RATE: ${MOCK_429_RATE:-0.02}
       MOCK_RETRY_AFTER: ${MOCK_RETRY_AFTER:-1s}
       MOCK_TIMEOUT_RATE: ${MOCK_TIMEOUT_RATE:-0}
+      # A real requests-per-minute limit, like a provider's (0 = none).
+      MOCK_RPM: ${MOCK_RPM:-0}
 
   api:
     build: { context: .., target: api }
@@ -94,6 +99,10 @@ services:
       RELAY_MOCKLLM_URL: http://mockllm:9000
       RELAY_WORKER_CONCURRENCY: ${RELAY_WORKER_CONCURRENCY:-4}
       RELAY_PROVIDER_TIMEOUT: ${RELAY_PROVIDER_TIMEOUT:-10s}
+      # provider:requests_per_minute:tokens_per_minute, shared by all workers.
+      RELAY_RATE_LIMITS: ${RELAY_RATE_LIMITS:-mock:3000:2000000}
+      # Extra model prices, model:input_per_million:output_per_million.
+      RELAY_PRICES: ${RELAY_PRICES:-}
     # Two worker processes in the same consumer group share the work.
     deploy:
       replicas: 2
