@@ -1,0 +1,4 @@
+workers=1 jobs=4000 seconds=107.06 jobs_per_sec=37.4
+workers=2 jobs=4000 seconds=54.85 jobs_per_sec=72.9
+workers=4 jobs=4000 seconds=27.53 jobs_per_sec=145.3
+workers=8 jobs=4000 seconds=13.85 jobs_per_sec=288.8

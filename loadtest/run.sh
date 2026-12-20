@@ -34,6 +34,16 @@ export RELAY_LOG_LEVEL=${RELAY_LOG_LEVEL:-info}
 
 psql_() { $COMPOSE exec -T postgres psql -U relay -d relay -tAq "$@"; }
 
+# worker_cpu_seconds: total CPU time the (single) worker container has used
+# since it started, read from Docker's stats API.
+DOCKER_SOCK=$(docker context inspect --format '{{.Endpoints.docker.Host}}' | sed 's|^unix://||')
+worker_cpu_seconds() {
+  local id
+  id=$($COMPOSE ps -q worker | head -1)
+  curl -s --unix-socket "$DOCKER_SOCK" "http://localhost/containers/$id/stats?stream=false&one-shot=true" |
+    python3 -c 'import sys, json; print(round(json.load(sys.stdin)["cpu_stats"]["cpu_usage"]["total_usage"] / 1e9, 2))'
+}
+
 k6() { # k6 <script> [env...]
   local script=$1; shift
   local envs=()
@@ -57,6 +67,7 @@ record_settings() {
     echo "ram: $(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 )) GB"
     echo "docker vm: $(docker info --format '{{.NCPU}} CPUs, {{.MemTotal}} bytes')"
     echo "k6: $K6_IMAGE"
+    [ "${SKIP_BUILD:-0}" = 1 ] && echo "images: pre-built, NOT from this commit (worker image $(docker images -q relay-worker:latest))"
     env | grep -E '^(MOCK_|RELAY_)' | sort
   } > "$OUT/settings.txt"
 }
@@ -82,9 +93,14 @@ enqueue() {
 # start the workers, and measure how fast they finish them all.
 drain() {
   local n=$1 count=$2 file=$3
-  $COMPOSE stop worker >/dev/null 2>&1
+  $COMPOSE rm -sf worker >/dev/null 2>&1 # fresh containers, so CPU counters start at 0
   reset_state
   k6 preload.js COUNT="$count" >/dev/null
+  # TRUNCATE leaves Postgres believing the table is empty, and it may plan
+  # queries for an empty table until autovacuum happens to ANALYZE it,
+  # which made some runs 2x slower at random. Analyze explicitly so every
+  # run starts from the same, accurate statistics.
+  psql_ -c "ANALYZE jobs"
   $COMPOSE up -d --scale worker="$n" --wait worker >/dev/null 2>&1
   until [ "$(psql_ -c "SELECT count(*) FROM jobs WHERE state = 'succeeded'")" = "$count" ]; do sleep 1; done
   # Throughput is measured from the jobs themselves: from the first job
@@ -92,7 +108,8 @@ drain() {
   psql_ -c "SELECT $n AS workers, count(*) AS jobs,
               round(extract(epoch FROM max(finished_at) - min(started_at))::numeric, 2) AS seconds,
               round(count(*) / extract(epoch FROM max(finished_at) - min(started_at))::numeric, 1) AS jobs_per_sec
-            FROM jobs" -F ' ' | awk -v c="${RELAY_WORKER_CONCURRENCY:-4}" '{printf "workers=%s concurrency=%s jobs=%s seconds=%s jobs_per_sec=%s\n",$1,c,$2,$3,$4}' | tee -a "$OUT/$file"
+            FROM jobs" -F ' ' | awk -v c="${RELAY_WORKER_CONCURRENCY:-4}" -v cpu="$( [ "$n" = 1 ] && worker_cpu_seconds || echo n/a )" \
+    '{printf "workers=%s concurrency=%s jobs=%s seconds=%s jobs_per_sec=%s worker_cpu_seconds=%s\n",$1,c,$2,$3,$4,cpu}' | tee -a "$OUT/$file"
 }
 
 scaling() {
@@ -109,15 +126,21 @@ overhead() {
   echo "== Scenario 3: per-job overhead (1 worker x 32 concurrent, instant mock, $count jobs)"
   export MOCK_LATENCY=0s RELAY_WORKER_CONCURRENCY=32
   $COMPOSE up -d --wait postgres redis mockllm api scheduler >/dev/null 2>&1
-  for i in 1 2 3; do # three runs, to see how much results vary
+  for i in 1 2 3 4 5; do # five runs, to see how much results vary
     drain 1 "$count" overhead.txt
   done
 }
 
 # Always rebuild first: `docker compose up` reuses existing images, so
-# without this a benchmark could silently measure old code.
-echo "building images from the current source..."
-$COMPOSE build api worker scheduler mockllm >/dev/null
+# without this a benchmark could silently measure old code. SKIP_BUILD=1
+# is only for deliberately measuring an older, pre-built image (A/B tests);
+# settings.txt then records that the images do NOT match the commit.
+if [ "${SKIP_BUILD:-0}" = 1 ]; then
+  echo "SKIP_BUILD=1: using existing images, NOT rebuilt from this commit"
+else
+  echo "building images from the current source..."
+  $COMPOSE build api worker scheduler mockllm >/dev/null
+fi
 
 record_settings
 case "$MODE" in

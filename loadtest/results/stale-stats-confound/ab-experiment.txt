@@ -1,0 +1,13 @@
+round=1 worker=before stats=stale jobs_per_sec=3273
+round=1 worker=before stats=analyzed jobs_per_sec=7491
+round=1 worker=after stats=stale jobs_per_sec=7972
+round=1 worker=after stats=analyzed jobs_per_sec=8015
+round=2 worker=before stats=stale jobs_per_sec=7411
+round=2 worker=before stats=analyzed jobs_per_sec=7416
+round=2 worker=after stats=stale jobs_per_sec=7563
+round=2 worker=after stats=analyzed jobs_per_sec=7828
+round=3 worker=before stats=stale jobs_per_sec=7438
+round=3 worker=before stats=analyzed jobs_per_sec=7404
+round=3 worker=after stats=stale jobs_per_sec=7912
+round=3 worker=after stats=analyzed jobs_per_sec=7950
+exit=0
