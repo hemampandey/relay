@@ -1,0 +1,8 @@
+# Load every dashboard JSON file in /var/lib/grafana/dashboards.
+apiVersion: 1
+providers:
+  - name: relay
+    folder: Relay
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

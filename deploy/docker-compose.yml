@@ -1,5 +1,9 @@
 # Local development stack: Postgres, Redis, migrations, API, workers, the
-# scheduler and the mock LLM. Prometheus and Grafana join in Phase 5.
+# scheduler, the mock LLM, Prometheus and Grafana.
+#
+#   API         http://localhost:8080
+#   Grafana     http://localhost:3000   (dashboard "Relay", no login needed to view)
+#   Prometheus  http://localhost:9090
 #
 # Passwords here are for local development only. Real deployments read
 # secrets from environment variables / GitHub secrets (Phase 8).
@@ -123,6 +127,32 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
 
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      # Anyone can VIEW dashboards without logging in: fine on localhost,
+      # and handy for a live demo. Editing still needs the admin login.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin} # local only
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/relay.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
 volumes:
   pgdata:
   redisdata:
+  promdata:
