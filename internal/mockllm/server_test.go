@@ -50,3 +50,20 @@ func TestMockEnforcesRequestsPerMinute(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Equal(t, "1", rec.Header().Get("Retry-After"))
 }
+
+func TestMockRecordsRequests(t *testing.T) {
+	t.Parallel()
+	h := NewHandler(Config{RecordRequests: true, ErrorRate: 0})
+
+	for _, id := range []string{"job-1:1", "job-2:1"} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/complete", strings.NewReader(`{"request_id":"`+id+`","model":"m","prompt":"p"}`))
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/requests", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, `{"request_id":"job-1:1","outcome":"ok"}
+{"request_id":"job-2:1","outcome":"ok"}
+`, rec.Body.String())
+}

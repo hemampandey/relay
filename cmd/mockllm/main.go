@@ -11,6 +11,7 @@
 //	MOCK_RETRY_AFTER     Retry-After sent with each 429       (default "1s")
 //	MOCK_TIMEOUT_RATE    fraction of requests that hang       (default 0)
 //	MOCK_RPM             real rate limit; above it, 429s      (default 0 = none)
+//	MOCK_RECORD          log every request at GET /v1/requests (default false; tests only)
 package main
 
 import (
@@ -47,6 +48,7 @@ func run() error {
 		RetryAfter:        duration("MOCK_RETRY_AFTER", "1s", &errs),
 		TimeoutRate:       rate("MOCK_TIMEOUT_RATE", &errs),
 		RequestsPerMinute: float64(integer("MOCK_RPM", "0", &errs)),
+		RecordRequests:    envOr("MOCK_RECORD", "false") == "true",
 	}
 	if err := errors.Join(errs...); err != nil {
 		return err

@@ -3,7 +3,9 @@
 //
 // It can be told to misbehave on purpose: slow responses, server errors,
 // rate limits (429) and requests that hang, each at a configurable rate.
-// Phase 7 adds a log of every request ID received.
+//
+// It can also record every request it receives (request ID and outcome), so
+// the chaos test can count how many times each job was actually executed.
 package mockllm
 
 import (
@@ -46,6 +48,28 @@ type Config struct {
 	// limit like a provider would: requests beyond it get a 429. This is
 	// what Relay's adaptive limiter has to discover and adapt to.
 	RequestsPerMinute float64
+
+	// RecordRequests keeps a log of every request, served at
+	// GET /v1/requests. It grows without limit, so it is for tests only.
+	RecordRequests bool
+}
+
+// Outcomes recorded in the request log.
+const (
+	OutcomeOK          = "ok"           // answered successfully: the work was done
+	OutcomeError       = "error"        // answered with HTTP 500
+	OutcomeRateLimited = "rate_limited" // answered with HTTP 429
+	OutcomeTimeout     = "timeout"      // simulated hang
+	// OutcomeClientGone: the caller disconnected (e.g. its worker was
+	// killed) while the mock was "generating". A real provider would
+	// usually still do, and bill, this work.
+	OutcomeClientGone = "client_gone"
+)
+
+// Record is one entry in the request log.
+type Record struct {
+	RequestID string `json:"request_id"`
+	Outcome   string `json:"outcome"`
 }
 
 // maxHang bounds a simulated timeout, in case a client has no deadline.
@@ -54,6 +78,7 @@ const maxHang = 5 * time.Minute
 // NewHandler returns the mock's HTTP handler.
 func NewHandler(cfg Config) http.Handler {
 	limiter := newBucket(cfg.RequestsPerMinute)
+	log := &requestLog{enabled: cfg.RecordRequests}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/complete", func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +89,7 @@ func NewHandler(cfg Config) http.Handler {
 		}
 
 		if !limiter.allow() {
+			log.add(req.RequestID, OutcomeRateLimited)
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
@@ -74,23 +100,28 @@ func NewHandler(cfg Config) http.Handler {
 		roll := rand.Float64() //nolint:gosec // G404: simulated failures, not security
 		switch {
 		case roll < cfg.TimeoutRate:
+			log.add(req.RequestID, OutcomeTimeout)
 			wait(r, maxHang) // hang; the client's own timeout fires first
 			return
 		case roll < cfg.TimeoutRate+cfg.RateLimitRate:
+			log.add(req.RequestID, OutcomeRateLimited)
 			if cfg.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.Itoa(int(cfg.RetryAfter.Seconds())))
 			}
 			http.Error(w, "rate limited", http.StatusTooManyRequests)
 			return
 		case roll < cfg.TimeoutRate+cfg.RateLimitRate+cfg.ErrorRate:
+			log.add(req.RequestID, OutcomeError)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
 
 		// Simulate a slow LLM, but stop early if the caller gives up.
 		if !wait(r, latency(cfg)) {
+			log.add(req.RequestID, OutcomeClientGone)
 			return
 		}
+		log.add(req.RequestID, OutcomeOK)
 
 		resp := Response{
 			Text:      fmt.Sprintf("mock %s completion (%d chars of prompt)", req.Model, len(req.Prompt)),
@@ -103,7 +134,42 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("ok"))
 	})
+	// The request log as NDJSON: one JSON object per line, which can be
+	// streamed and read line by line without loading it all at once.
+	mux.HandleFunc("GET /v1/requests", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		enc := json.NewEncoder(w) // Encode writes one value plus "\n"
+		for _, rec := range log.snapshot() {
+			if err := enc.Encode(rec); err != nil {
+				return
+			}
+		}
+	})
 	return mux
+}
+
+// requestLog is an append-only, concurrency-safe list of Records.
+type requestLog struct {
+	enabled bool
+	mu      sync.Mutex
+	records []Record
+}
+
+func (l *requestLog) add(requestID, outcome string) {
+	if !l.enabled {
+		return
+	}
+	l.mu.Lock()
+	l.records = append(l.records, Record{RequestID: requestID, Outcome: outcome})
+	l.mu.Unlock()
+}
+
+// snapshot returns a copy, so it can be read without holding the lock while
+// new requests keep appending.
+func (l *requestLog) snapshot() []Record {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]Record(nil), l.records...)
 }
 
 // wait sleeps for d and returns true, or returns false early if the client
