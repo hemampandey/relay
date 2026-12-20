@@ -53,7 +53,7 @@ func run() error {
 	m := metrics.New()
 	m.Register(metrics.NewQueueCollector(q.Stats, logger))
 	go func() {
-		if err := m.Serve(ctx, cfg.MetricsAddr, logger); err != nil {
+		if err := m.Serve(ctx, cfg.MetricsAddr, cfg.Pprof, logger); err != nil {
 			logger.Error("metrics server stopped", "error", err)
 		}
 	}()

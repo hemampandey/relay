@@ -73,9 +73,11 @@ type Config struct {
 	// OpenAIBaseURL lets the OpenAI provider point at any compatible server.
 	OpenAIBaseURL string
 
-	// MetricsAddr is where the worker and scheduler serve /metrics. (The API
-	// serves /metrics on HTTPAddr instead.)
+	// MetricsAddr is the internal port where every process serves /metrics
+	// (and pprof, if enabled). The API also serves /metrics on HTTPAddr.
 	MetricsAddr string
+	// Pprof enables Go's profiler on MetricsAddr. Off by default.
+	Pprof bool
 }
 
 // RateLimit is one provider's limit. 0 means "unlimited" for that dimension.
@@ -189,6 +191,12 @@ func Load(lookup LookupFunc) (Config, error) {
 		return Config{}, fmt.Errorf("parse RELAY_PRICES: %w", err)
 	}
 	cfg.Prices = prices
+
+	pprofOn, err := strconv.ParseBool(getOr(lookup, "RELAY_PPROF", "false"))
+	if err != nil {
+		return Config{}, errors.New("RELAY_PPROF must be true or false")
+	}
+	cfg.Pprof = pprofOn
 
 	cfg.OpenAIAPIKey = getOr(lookup, "RELAY_OPENAI_API_KEY", "")
 	cfg.OpenAIBaseURL = getOr(lookup, "RELAY_OPENAI_BASE_URL", "https://api.openai.com/v1")

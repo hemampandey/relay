@@ -92,6 +92,7 @@ func TestLoad(t *testing.T) {
 				"RELAY_OPENAI_API_KEY":       "sk-test",
 				"RELAY_OPENAI_BASE_URL":      "http://localhost:1234/v1",
 				"RELAY_METRICS_ADDR":         ":9100",
+				"RELAY_PPROF":                "true",
 			},
 			want: Config{
 				HTTPAddr:          ":9090",
@@ -118,6 +119,7 @@ func TestLoad(t *testing.T) {
 				OpenAIAPIKey:       "sk-test",
 				OpenAIBaseURL:      "http://localhost:1234/v1",
 				MetricsAddr:        ":9100",
+				Pprof:              true,
 			},
 		},
 		{

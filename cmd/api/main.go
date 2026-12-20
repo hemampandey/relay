@@ -57,6 +57,15 @@ func run() error {
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
 	defer func() { _ = rdb.Close() }()
 
+	// The API's /metrics is on its main port; this internal server adds
+	// pprof (when enabled) without exposing it on the public port.
+	m := metrics.New()
+	go func() {
+		if err := m.Serve(ctx, cfg.MetricsAddr, cfg.Pprof, logger); err != nil {
+			logger.Error("internal metrics server stopped", "error", err)
+		}
+	}()
+
 	srv := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: api.New(api.Deps{
@@ -65,7 +74,7 @@ func run() error {
 			DB:        pool,
 			Keys:      cfg.APIKeys,
 			Providers: cfg.Providers(),
-			Metrics:   metrics.New(),
+			Metrics:   m,
 			Logger:    logger,
 		}).Routes(),
 		// Without a header timeout, a client that sends headers very slowly
