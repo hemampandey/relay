@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/hemampandey/relay/internal/job"
@@ -65,6 +66,18 @@ func TestJobSucceedsEndToEnd(t *testing.T) {
 	// ...but pretends it doesn't exist for any other client.
 	code, _ = s.do(t, http.MethodGet, "/v1/jobs/"+submitted.ID, "other-secret", "")
 	require.Equal(t, http.StatusNotFound, code)
+
+	// 6. The metrics recorded it. testutil.ToFloat64 reads a metric's
+	// current value directly, without going through /metrics.
+	require.InDelta(t, 1, testutil.ToFloat64(s.metrics.JobsEnqueued.WithLabelValues("normal")), 0)
+	require.InDelta(t, 1, testutil.ToFloat64(s.metrics.JobsCompleted.WithLabelValues("succeeded")), 0)
+	require.InDelta(t, j.CostUSD, testutil.ToFloat64(s.metrics.CostUSD.WithLabelValues("mock", "small")), 1e-9)
+	require.Equal(t, 1, testutil.CollectAndCount(s.metrics.JobEndToEnd), "end-to-end histogram has a series")
+
+	stats, err := s.queue.Stats(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, stats.Waiting["normal"], "nothing left waiting")
+	require.Zero(t, stats.InFlight["normal"], "nothing left in flight")
 }
 
 // do sends one request to the API and returns the status code and body.

@@ -28,6 +28,7 @@ import (
 	"github.com/hemampandey/relay/internal/config"
 	"github.com/hemampandey/relay/internal/cost"
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/mockllm"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
@@ -40,14 +41,15 @@ const testAPIKey = "integration-secret"
 
 // stack is one complete, isolated Relay system for a single test.
 type stack struct {
-	pool   *pgxpool.Pool
-	rdb    *redis.Client
-	repo   *job.Repository
-	queue  *queue.Queue
-	apiURL string
-	prov   provider.Provider
-	opts   stackOptions
-	logger *slog.Logger
+	pool    *pgxpool.Pool
+	rdb     *redis.Client
+	repo    *job.Repository
+	queue   *queue.Queue
+	apiURL  string
+	prov    provider.Provider
+	opts    stackOptions
+	metrics *metrics.Metrics
+	logger  *slog.Logger
 }
 
 // stackOptions tunes a test stack. The zero value gives sensible defaults.
@@ -114,16 +116,22 @@ func newStack(t *testing.T, opts stackOptions) *stack {
 		prov = provider.NewMock(mock.URL, &http.Client{})
 	}
 
+	// One registry for the whole in-process stack, so tests can read what
+	// the API, worker and scheduler recorded.
+	m := metrics.New()
+	m.Register(metrics.NewQueueCollector(q.Stats, logger))
+
 	apiSrv := httptest.NewServer(api.New(api.Deps{
-		Repo:   repo,
-		Queue:  q,
-		DB:     pool,
-		Keys:   []config.APIKey{{ID: "tester", Secret: testAPIKey}, {ID: "other", Secret: "other-secret"}},
-		Logger: logger,
+		Repo:    repo,
+		Queue:   q,
+		DB:      pool,
+		Keys:    []config.APIKey{{ID: "tester", Secret: testAPIKey}, {ID: "other", Secret: "other-secret"}},
+		Metrics: m,
+		Logger:  logger,
 	}).Routes())
 	t.Cleanup(apiSrv.Close)
 
-	s := &stack{pool: pool, rdb: rdb, repo: repo, queue: q, apiURL: apiSrv.URL, prov: prov, opts: opts, logger: logger}
+	s := &stack{pool: pool, rdb: rdb, repo: repo, queue: q, apiURL: apiSrv.URL, prov: prov, opts: opts, metrics: m, logger: logger}
 
 	// --- Scheduler and worker, each in a background goroutine ---
 	sched := scheduler.New(scheduler.Config{
@@ -132,6 +140,7 @@ func newStack(t *testing.T, opts stackOptions) *stack {
 		Interval:          20 * time.Millisecond,
 		VisibilityTimeout: opts.visibilityTimeout,
 		SweepAfter:        opts.sweepAfter,
+		Metrics:           m,
 		Logger:            logger,
 	})
 	runInBackground(t, ctx, sched.Run)
@@ -157,6 +166,7 @@ func (s *stack) newWorker(name string, shutdownTimeout time.Duration) *worker.Wo
 		// Tiny delays so retry tests finish in milliseconds, not minutes.
 		Retry:     retry.Policy{Base: 10 * time.Millisecond, Cap: 50 * time.Millisecond},
 		Prices:    cost.DefaultTable(),
+		Metrics:   s.metrics,
 		Repo:      s.repo,
 		Queue:     s.queue,
 		Providers: []provider.Provider{s.prov},

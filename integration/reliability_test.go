@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/hemampandey/relay/internal/job"
@@ -58,6 +59,7 @@ func TestRetryableFailureEventuallySucceeds(t *testing.T) {
 
 	require.Equal(t, 3, j.Attempt, "two failures, then success on attempt 3")
 	require.EqualValues(t, 3, fake.calls.Load())
+	require.InDelta(t, 2, testutil.ToFloat64(s.metrics.JobRetries.WithLabelValues("mock", "server_error")), 0)
 	require.Nil(t, j.LastError, "a success clears the previous error")
 }
 
@@ -81,6 +83,7 @@ func TestExhaustedAttemptsGoToDLQ(t *testing.T) {
 	j := s.waitForState(t, id, job.StateDead)
 	require.Equal(t, 3, j.Attempt)
 	require.Contains(t, *j.LastError, "HTTP 500")
+	require.InDelta(t, 1, testutil.ToFloat64(s.metrics.JobsCompleted.WithLabelValues("dead")), 0)
 
 	// It is listed by GET /v1/dlq...
 	code, body := s.do(t, http.MethodGet, "/v1/dlq", testAPIKey, "")

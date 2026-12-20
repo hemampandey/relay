@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/hemampandey/relay/internal/job"
@@ -40,6 +41,7 @@ func TestStuckJobIsReclaimed(t *testing.T) {
 	require.Equal(t, 2, j.Attempt, "attempt 1 died with the worker; attempt 2 succeeded")
 	require.EqualValues(t, 1, fake.calls.Load(), "the crashed attempt never reached the provider")
 	s.requireNothingPending(t)
+	require.InDelta(t, 1, testutil.ToFloat64(s.metrics.JobsReclaimed), 0)
 }
 
 // TestHeartbeatKeepsLongJobAlive runs a job that takes 5x the visibility
