@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Relay benchmarks. Usage: loadtest/run.sh [enqueue|scaling|all] [label]
+# Relay benchmarks. Usage: loadtest/run.sh [enqueue|scaling|overhead|all] [label]
 #
 #   enqueue  Scenario 1: raise the POST /v1/jobs rate step by step until p99
 #            latency goes above 50ms. Workers are stopped so the API is
@@ -7,6 +7,10 @@
 #   scaling  Scenario 2: preload jobs, then measure how fast 1, 2, 4 and 8
 #            workers drain them (mock LLM at a fixed 100ms, no failures,
 #            no rate limit), i.e. maximum end-to-end jobs per second.
+#   overhead Scenario 3: one worker running 32 jobs at once against a mock
+#            that answers instantly. With no LLM wait to hide behind, jobs/s
+#            measures Relay's own cost per job (Redis + Postgres round
+#            trips, CPU). This is the scenario to profile and optimise.
 #
 # Raw results go to loadtest/results/<label>/. Everything runs on this one
 # machine, so treat absolute numbers as a lower bound and compare runs
@@ -62,7 +66,7 @@ enqueue() {
   $COMPOSE up -d --wait postgres redis mockllm api scheduler >/dev/null 2>&1
   $COMPOSE stop worker >/dev/null 2>&1
   reset_state
-  for rate in 100 200 400 600 800 1000 1200 1500 2000 2500 3000; do
+  for rate in 500 1000 2000 3000 4000 5000 6000 8000 10000 12000 15000; do
     line=$(k6 enqueue.js RATE=$rate DURATION=20s OUT=/results/enqueue-$rate.json)
     echo "$line" | tee -a "$OUT/enqueue.txt"
     p99=$(echo "$line" | sed -E 's/.*p99=([0-9.]+)ms.*/\1/')
@@ -74,22 +78,39 @@ enqueue() {
   done
 }
 
+# drain <workers> <jobs> <results file>: preload jobs with no worker running,
+# start the workers, and measure how fast they finish them all.
+drain() {
+  local n=$1 count=$2 file=$3
+  $COMPOSE stop worker >/dev/null 2>&1
+  reset_state
+  k6 preload.js COUNT="$count" >/dev/null
+  $COMPOSE up -d --scale worker="$n" --wait worker >/dev/null 2>&1
+  until [ "$(psql_ -c "SELECT count(*) FROM jobs WHERE state = 'succeeded'")" = "$count" ]; do sleep 1; done
+  # Throughput is measured from the jobs themselves: from the first job
+  # starting to the last finishing. Worker start-up time is excluded.
+  psql_ -c "SELECT $n AS workers, count(*) AS jobs,
+              round(extract(epoch FROM max(finished_at) - min(started_at))::numeric, 2) AS seconds,
+              round(count(*) / extract(epoch FROM max(finished_at) - min(started_at))::numeric, 1) AS jobs_per_sec
+            FROM jobs" -F ' ' | awk -v c="${RELAY_WORKER_CONCURRENCY:-4}" '{printf "workers=%s concurrency=%s jobs=%s seconds=%s jobs_per_sec=%s\n",$1,c,$2,$3,$4}' | tee -a "$OUT/$file"
+}
+
 scaling() {
   local count=${SCALING_JOBS:-4000}
   echo "== Scenario 2: worker scaling ($count jobs, mock latency $MOCK_LATENCY)"
   $COMPOSE up -d --wait postgres redis mockllm api scheduler >/dev/null 2>&1
   for n in 1 2 4 8; do
-    $COMPOSE stop worker >/dev/null 2>&1
-    reset_state
-    k6 preload.js COUNT="$count" >/dev/null
-    $COMPOSE up -d --scale worker="$n" --wait worker >/dev/null 2>&1
-    until [ "$(psql_ -c "SELECT count(*) FROM jobs WHERE state = 'succeeded'")" = "$count" ]; do sleep 1; done
-    # Throughput is measured from the jobs themselves: from the first job
-    # starting to the last finishing. Worker start-up time is excluded.
-    psql_ -c "SELECT $n AS workers, count(*) AS jobs,
-                round(extract(epoch FROM max(finished_at) - min(started_at))::numeric, 2) AS seconds,
-                round(count(*) / extract(epoch FROM max(finished_at) - min(started_at))::numeric, 1) AS jobs_per_sec
-              FROM jobs" -F ' ' | awk '{printf "workers=%s jobs=%s seconds=%s jobs_per_sec=%s\n",$1,$2,$3,$4}' | tee -a "$OUT/scaling.txt"
+    drain "$n" "$count" scaling.txt
+  done
+}
+
+overhead() {
+  local count=${OVERHEAD_JOBS:-10000}
+  echo "== Scenario 3: per-job overhead (1 worker x 32 concurrent, instant mock, $count jobs)"
+  export MOCK_LATENCY=0s RELAY_WORKER_CONCURRENCY=32
+  $COMPOSE up -d --wait postgres redis mockllm api scheduler >/dev/null 2>&1
+  for i in 1 2 3; do # three runs, to see how much results vary
+    drain 1 "$count" overhead.txt
   done
 }
 
@@ -97,8 +118,9 @@ record_settings
 case "$MODE" in
   enqueue) enqueue ;;
   scaling) scaling ;;
-  all) enqueue; scaling ;;
-  *) echo "usage: $0 [enqueue|scaling|all] [label]"; exit 1 ;;
+  overhead) overhead ;;
+  all) enqueue; scaling; overhead ;;
+  *) echo "usage: $0 [enqueue|scaling|overhead|all] [label]"; exit 1 ;;
 esac
 echo "Raw results: $OUT"
 echo "Restore the normal stack with: make up"
