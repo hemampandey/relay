@@ -114,6 +114,11 @@ overhead() {
   done
 }
 
+# Always rebuild first: `docker compose up` reuses existing images, so
+# without this a benchmark could silently measure old code.
+echo "building images from the current source..."
+$COMPOSE build api worker scheduler mockllm >/dev/null
+
 record_settings
 case "$MODE" in
   enqueue) enqueue ;;
