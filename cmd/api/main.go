@@ -18,6 +18,7 @@ import (
 	"github.com/hemampandey/relay/internal/api"
 	"github.com/hemampandey/relay/internal/config"
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/queue"
 )
 
@@ -64,6 +65,7 @@ func run() error {
 			DB:        pool,
 			Keys:      cfg.APIKeys,
 			Providers: cfg.Providers(),
+			Metrics:   metrics.New(),
 			Logger:    logger,
 		}).Routes(),
 		// Without a header timeout, a client that sends headers very slowly

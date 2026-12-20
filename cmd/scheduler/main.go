@@ -15,6 +15,7 @@ import (
 
 	"github.com/hemampandey/relay/internal/config"
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/queue"
 	"github.com/hemampandey/relay/internal/scheduler"
 )
@@ -45,9 +46,22 @@ func run() error {
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
 	defer func() { _ = rdb.Close() }()
 
+	q := queue.New(rdb)
+
+	// The scheduler is the natural home for queue-wide gauges: there is
+	// usually one of it, while workers come and go.
+	m := metrics.New()
+	m.Register(metrics.NewQueueCollector(q.Stats, logger))
+	go func() {
+		if err := m.Serve(ctx, cfg.MetricsAddr, logger); err != nil {
+			logger.Error("metrics server stopped", "error", err)
+		}
+	}()
+
 	s := scheduler.New(scheduler.Config{
 		Repo:              job.NewRepository(pool),
-		Queue:             queue.New(rdb),
+		Queue:             q,
+		Metrics:           m,
 		Interval:          cfg.SchedulerInterval,
 		VisibilityTimeout: cfg.VisibilityTimeout,
 		SweepAfter:        cfg.SweepAfter,

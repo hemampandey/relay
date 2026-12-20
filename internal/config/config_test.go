@@ -65,6 +65,7 @@ func TestLoad(t *testing.T) {
 				OutputTokenReserve: 256,
 				Prices:             cost.DefaultTable(),
 				OpenAIBaseURL:      "https://api.openai.com/v1",
+				MetricsAddr:        ":2112",
 			},
 		},
 		{
@@ -90,6 +91,7 @@ func TestLoad(t *testing.T) {
 				"RELAY_PRICES":               "gpt-x:0.15:0.60",
 				"RELAY_OPENAI_API_KEY":       "sk-test",
 				"RELAY_OPENAI_BASE_URL":      "http://localhost:1234/v1",
+				"RELAY_METRICS_ADDR":         ":9100",
 			},
 			want: Config{
 				HTTPAddr:          ":9090",
@@ -115,6 +117,7 @@ func TestLoad(t *testing.T) {
 				Prices:             withPrice(cost.DefaultTable(), "gpt-x", cost.Price{InputPerMillion: 0.15, OutputPerMillion: 0.60}),
 				OpenAIAPIKey:       "sk-test",
 				OpenAIBaseURL:      "http://localhost:1234/v1",
+				MetricsAddr:        ":9100",
 			},
 		},
 		{

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/hemampandey/relay/internal/config"
+	"github.com/hemampandey/relay/internal/metrics"
 )
 
 // newTestServer builds a Server with no database or Redis. That is enough
@@ -18,9 +19,27 @@ import (
 // Routes that need real storage are covered by the integration test.
 func newTestServer() http.Handler {
 	return New(Deps{
-		Keys:   []config.APIKey{{ID: "tester", Secret: "secret-key"}},
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Keys:    []config.APIKey{{ID: "tester", Secret: "secret-key"}},
+		Metrics: metrics.New(),
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}).Routes()
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	t.Parallel()
+	h := newTestServer()
+
+	// Make one request first, so the HTTP latency histogram has a sample.
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	// Labelled by route pattern, and no API key needed to scrape.
+	require.Contains(t, body, `relay_http_request_duration_seconds_count{code="200",method="GET",route="/healthz"} 1`)
+	require.Contains(t, body, "go_goroutines") // standard runtime metrics
 }
 
 func TestHealthz(t *testing.T) {

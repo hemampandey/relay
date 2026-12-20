@@ -15,6 +15,7 @@ import (
 
 	"github.com/hemampandey/relay/internal/config"
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
 	"github.com/hemampandey/relay/internal/ratelimit"
@@ -72,6 +73,13 @@ func run() error {
 		limits[name] = ratelimit.Limit{RequestsPerMinute: l.RequestsPerMinute, TokensPerMinute: l.TokensPerMinute}
 	}
 
+	m := metrics.New()
+	go func() {
+		if err := m.Serve(ctx, cfg.MetricsAddr, logger); err != nil {
+			logger.Error("metrics server stopped", "error", err)
+		}
+	}()
+
 	w := worker.New(worker.Config{
 		Name:               name,
 		Concurrency:        cfg.WorkerConcurrency,
@@ -82,6 +90,7 @@ func run() error {
 		Limiter:            ratelimit.New(rdb, limits, ratelimit.Config{}),
 		OutputTokenReserve: cfg.OutputTokenReserve,
 		Prices:             cfg.Prices,
+		Metrics:            m,
 		Repo:               job.NewRepository(pool),
 		Queue:              queue.New(rdb),
 		Providers:          providers,

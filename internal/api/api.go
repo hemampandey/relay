@@ -15,6 +15,7 @@ import (
 
 	"github.com/hemampandey/relay/internal/config"
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/queue"
 )
 
@@ -46,6 +47,7 @@ type Server struct {
 	db        pinger
 	keys      []config.APIKey
 	providers map[string]bool
+	metrics   *metrics.Metrics
 	logger    *slog.Logger
 }
 
@@ -59,6 +61,7 @@ type Deps struct {
 	// Providers lists the provider names jobs may use, e.g. ["mock"].
 	// Empty means just "mock".
 	Providers []string
+	Metrics   *metrics.Metrics
 	Logger    *slog.Logger
 }
 
@@ -71,7 +74,10 @@ func New(d Deps) *Server {
 	for _, p := range d.Providers {
 		providers[p] = true
 	}
-	return &Server{repo: d.Repo, queue: d.Queue, db: d.DB, keys: d.Keys, providers: providers, logger: d.Logger}
+	return &Server{
+		repo: d.Repo, queue: d.Queue, db: d.DB, keys: d.Keys,
+		providers: providers, metrics: d.Metrics, logger: d.Logger,
+	}
 }
 
 // Routes returns the HTTP handler with every route registered.
@@ -80,9 +86,11 @@ func (s *Server) Routes() http.Handler {
 	// Recoverer turns a panic in a handler into a 500 instead of crashing
 	// the whole process.
 	r.Use(middleware.Recoverer)
+	r.Use(s.observe)
 
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
+	r.Method(http.MethodGet, "/metrics", s.metrics.Handler())
 
 	// Everything under /v1 requires a valid X-API-Key.
 	r.Route("/v1", func(r chi.Router) {
@@ -189,6 +197,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		s.logger.Error("enqueue job failed; the sweeper will retry it", "job_id", j.ID, "error", err)
 	}
 
+	s.metrics.JobsEnqueued.WithLabelValues(string(j.Priority)).Inc()
 	s.logger.Info("job submitted", "job_id", j.ID, "api_key_id", j.APIKeyID, "priority", j.Priority, "state", j.State)
 	w.Header().Set("Location", "/v1/jobs/"+j.ID)
 	// 202 Accepted: "I've taken your request, the work happens later."

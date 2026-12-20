@@ -72,6 +72,10 @@ type Config struct {
 	OpenAIAPIKey string
 	// OpenAIBaseURL lets the OpenAI provider point at any compatible server.
 	OpenAIBaseURL string
+
+	// MetricsAddr is where the worker and scheduler serve /metrics. (The API
+	// serves /metrics on HTTPAddr instead.)
+	MetricsAddr string
 }
 
 // RateLimit is one provider's limit. 0 means "unlimited" for that dimension.
@@ -111,6 +115,8 @@ func Load(lookup LookupFunc) (Config, error) {
 		RedisAddr:  getOr(lookup, "RELAY_REDIS_ADDR", "localhost:6379"),
 		MockLLMURL: getOr(lookup, "RELAY_MOCKLLM_URL", "http://localhost:9000"),
 		WorkerName: getOr(lookup, "RELAY_WORKER_NAME", ""),
+		// 2112 is a conventional port for Prometheus exporters.
+		MetricsAddr: getOr(lookup, "RELAY_METRICS_ADDR", ":2112"),
 	}
 
 	dbURL, ok := lookup("RELAY_DATABASE_URL")
