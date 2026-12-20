@@ -392,11 +392,12 @@ func (w *Worker) run(ctx context.Context, j job.Job, log *slog.Logger) (provider
 	// Counted here, as soon as the call succeeds: the provider charges for
 	// it even if saving the result later turns out to be stale.
 	w.metrics.CostUSD.WithLabelValues(p.Name(), payload.Model).Add(costUSD)
-	// TODO(me): if `priced` is false, the model is missing from the price
-	// table and this job's cost is silently recorded as $0. Log a warning
-	// (log.Warn) naming the model, so an operator notices and adds a price
-	// with RELAY_PRICES. Then delete the `_ = priced` line below.
-	_ = priced
+	if !priced {
+		// Without this, the job's cost would silently be recorded as $0
+		// and spending would look lower than it really is.
+		log.Warn("model has no price; recording cost as $0 (add it with RELAY_PRICES)",
+			"provider", p.Name(), "model", payload.Model)
+	}
 	return resp, costUSD, nil
 }
 

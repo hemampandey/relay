@@ -239,14 +239,7 @@ func (s *Server) handleCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	// Any stream message or delayed-set entry for this job is left in
 	// place: the worker or scheduler will see "cancelled" and skip it.
-	//
-	// TODO(me): cancellations are invisible on the dashboard. Count them:
-	//   1. In internal/metrics/metrics.go, add a `JobsCancelled prometheus.Counter`
-	//      named "relay_jobs_cancelled_total" (copy how JobsReclaimed is made
-	//      and registered).
-	//   2. Increment it here with s.metrics.JobsCancelled.Inc().
-	//   3. In integration/reliability_test.go's TestCancelScheduledJob, assert
-	//      it is 1 with testutil.ToFloat64 (see TestStuckJobIsReclaimed).
+	s.metrics.JobsCancelled.Inc()
 	s.logger.Info("job cancelled", "job_id", j.ID)
 	writeJSON(w, http.StatusOK, toResponse(cancelled))
 }

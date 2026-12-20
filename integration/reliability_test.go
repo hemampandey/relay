@@ -145,6 +145,8 @@ func TestCancelScheduledJob(t *testing.T) {
 	// Cancelling twice is a conflict: a cancelled job is final.
 	code, _ = s.do(t, http.MethodPost, "/v1/jobs/"+id+"/cancel", testAPIKey, "")
 	require.Equal(t, http.StatusConflict, code)
+	// Only the successful cancel is counted, not the rejected second one.
+	require.InDelta(t, 1, testutil.ToFloat64(s.metrics.JobsCancelled), 0)
 
 	// Wait past run_at: the scheduler must drop it instead of running it.
 	require.Eventually(t, func() bool {

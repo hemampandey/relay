@@ -40,6 +40,7 @@ type Metrics struct {
 	RateLimitFactor *prometheus.GaugeVec     // provider: AIMD factor, 0..1
 	CostUSD         *prometheus.CounterVec   // provider, model
 	JobsReclaimed   prometheus.Counter
+	JobsCancelled   prometheus.Counter
 	HTTPDuration    *prometheus.HistogramVec // method, route, code
 }
 
@@ -100,6 +101,10 @@ func New() *Metrics {
 			Name: "relay_jobs_reclaimed_total",
 			Help: "Jobs taken back from workers that stopped heartbeating.",
 		}),
+		JobsCancelled: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "relay_jobs_cancelled_total",
+			Help: "Jobs cancelled by clients before they started.",
+		}),
 		HTTPDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "relay_http_request_duration_seconds",
 			Help: "API request latency by route pattern.",
@@ -111,7 +116,7 @@ func New() *Metrics {
 	reg.MustRegister(
 		m.JobsEnqueued, m.JobsCompleted, m.JobRetries, m.JobDuration, m.JobEndToEnd,
 		m.RateLimitWait, m.Provider429, m.RateLimitFactor, m.CostUSD, m.JobsReclaimed,
-		m.HTTPDuration,
+		m.JobsCancelled, m.HTTPDuration,
 	)
 	return m
 }
