@@ -51,8 +51,8 @@ lint: ## Run golangci-lint (local binary if installed, otherwise Docker)
 integration: ## Integration tests against real Postgres + Redis containers (needs Docker)
 	go test -race -count=1 -tags=integration ./integration/...
 
-loadtest: ## k6 load tests (Phase 6)
-	@echo "load tests arrive in Phase 6"
+loadtest: ## Benchmarks (k6): enqueue rate sweep + worker scaling. Results in loadtest/results/
+	./loadtest/run.sh all
 
 chaos: ## Chaos test (Phase 7)
 	@echo "chaos test arrives in Phase 7"

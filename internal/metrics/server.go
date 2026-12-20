@@ -6,10 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	// Importing net/http/pprof also registers its handlers on Go's global
-	// DefaultServeMux. Relay never serves DefaultServeMux, so only the
-	// explicit, opt-in routes in Serve are reachable.
-	"net/http/pprof" //nolint:gosec // G108: see comment above
+	"net/http/pprof" //nolint:gosec // G108: see the note in Serve
 	"time"
 )
 
@@ -22,6 +19,9 @@ func (m *Metrics) Serve(ctx context.Context, addr string, withPprof bool, logger
 	if withPprof {
 		// pprof reveals internals and a CPU profile costs CPU while it runs,
 		// so it is opt-in (RELAY_PPROF=true) and only on this internal port.
+		// (Importing net/http/pprof also registers these handlers on Go's
+		// global DefaultServeMux, but Relay never serves that mux, so only
+		// the routes below are reachable.)
 		mux.HandleFunc("/debug/pprof/", pprof.Index)
 		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 		mux.HandleFunc("/debug/pprof/profile", pprof.Profile) // CPU profile
