@@ -85,6 +85,10 @@ services:
       MOCK_TIMEOUT_RATE: ${MOCK_TIMEOUT_RATE:-0}
       # A real requests-per-minute limit, like a provider's (0 = none).
       MOCK_RPM: ${MOCK_RPM:-0}
+      # Log every request at GET /v1/requests (the chaos checker reads it).
+      MOCK_RECORD: ${MOCK_RECORD:-false}
+    ports:
+      - "9000:9000" # local only: lets the chaos checker read the request log
 
   api:
     build: { context: .., target: api }

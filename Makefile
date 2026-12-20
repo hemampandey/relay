@@ -54,5 +54,5 @@ integration: ## Integration tests against real Postgres + Redis containers (need
 loadtest: ## Benchmarks (k6): enqueue rate sweep + worker scaling. Results in loadtest/results/
 	./loadtest/run.sh all
 
-chaos: ## Chaos test (Phase 7)
-	@echo "chaos test arrives in Phase 7"
+chaos: ## Chaos test: 100k jobs, kill a random worker every 10s, then verify nothing was lost
+	./chaos/run.sh
