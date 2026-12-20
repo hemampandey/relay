@@ -343,6 +343,41 @@ func (q *Queue) Trim(ctx context.Context) error {
 	return nil
 }
 
+// RemoveStaleConsumers deletes consumers left behind by workers that no
+// longer exist. Every worker process registers a consumer the first time it
+// reads, and Redis keeps it forever, so a deployment that replaces workers
+// (or the chaos test, which kills one every 10s) piles them up.
+//
+// A consumer is deleted only if BOTH hold:
+//   - pending == 0: XGROUP DELCONSUMER also discards the consumer's pending
+//     messages, which would lose them. With none pending, nothing is lost.
+//   - idle >= minIdle: "idle" is the time since the consumer's last
+//     ATTEMPTED read. A live worker attempts a read at least every few
+//     seconds (even with an empty queue), so a long idle time means the
+//     process is gone, and it can't be reading at the moment we delete.
+//
+// Deleting a live consumer by mistake would be harmless anyway: Redis
+// recreates a consumer automatically on its next XREADGROUP.
+func (q *Queue) RemoveStaleConsumers(ctx context.Context, minIdle time.Duration) (int, error) {
+	removed := 0
+	for _, s := range streams {
+		consumers, err := q.rdb.XInfoConsumers(ctx, s, GroupName).Result()
+		if err != nil {
+			return removed, fmt.Errorf("xinfo consumers %s: %w", s, err)
+		}
+		for _, c := range consumers {
+			if c.Pending > 0 || c.Idle < minIdle || c.Name == reclaimConsumer {
+				continue
+			}
+			if err := q.rdb.XGroupDelConsumer(ctx, s, GroupName, c.Name).Err(); err != nil {
+				return removed, fmt.Errorf("delete consumer %s on %s: %w", c.Name, s, err)
+			}
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 // Ping checks that Redis is reachable (used by /readyz).
 func (q *Queue) Ping(ctx context.Context) error {
 	return q.rdb.Ping(ctx).Err()

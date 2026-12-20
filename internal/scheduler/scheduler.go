@@ -7,7 +7,8 @@
 //  3. Sweeps lost jobs: jobs saved in Postgres that never made it into
 //     Redis (the "dual write" gap) are put on a stream.
 //  4. Trims the streams (every trimEvery), deleting entries that have been
-//     delivered and acknowledged.
+//     delivered and acknowledged, and removes consumers left behind by
+//     workers that no longer exist.
 //
 // Every step is idempotent (safe to repeat), so a crash at any point, or
 // two schedulers running at once, can cause duplicate stream messages but
@@ -30,9 +31,12 @@ const (
 	// batchSize caps how many items one tick handles per step, so a huge
 	// backlog is worked through in steady chunks instead of one enormous pass.
 	batchSize = 500
-	// trimEvery is how often the streams are trimmed. Trimming isn't urgent,
-	// so there is no need to do it on every tick.
+	// trimEvery is how often the streams are trimmed and stale consumers
+	// removed. Neither is urgent, so there is no need to do it every tick.
 	trimEvery = 10 * time.Second
+	// staleConsumerIdle: a consumer that hasn't even attempted a read for
+	// this long belongs to a worker that is gone (live ones read every 2s).
+	staleConsumerIdle = 5 * time.Minute
 )
 
 // Config lists everything New needs.
@@ -83,9 +87,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			s.reclaim(ctx)
 			s.sweep(ctx)
 			if time.Since(lastTrim) >= trimEvery {
-				if err := s.cfg.Queue.Trim(ctx); err != nil {
-					s.logger.Error("trim streams failed", "error", err)
-				}
+				s.tidy(ctx)
 				lastTrim = time.Now()
 			}
 		}
@@ -145,6 +147,20 @@ func (s *Scheduler) promote(ctx context.Context, id string) {
 	}
 	s.unschedule(ctx, id, log)
 	log.Info("job promoted", "priority", j.Priority)
+}
+
+// tidy trims the streams and removes stale consumers.
+func (s *Scheduler) tidy(ctx context.Context) {
+	if err := s.cfg.Queue.Trim(ctx); err != nil {
+		s.logger.Error("trim streams failed", "error", err)
+	}
+	n, err := s.cfg.Queue.RemoveStaleConsumers(ctx, staleConsumerIdle)
+	if err != nil {
+		s.logger.Error("remove stale consumers failed", "error", err)
+	}
+	if n > 0 {
+		s.logger.Info("removed stale consumers", "count", n)
+	}
 }
 
 // isFinal reports whether a job has reached a state it can only leave by

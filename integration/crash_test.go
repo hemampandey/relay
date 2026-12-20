@@ -249,3 +249,34 @@ func TestTrimKeepsUnfinishedMessages(t *testing.T) {
 		return err == nil && n <= 1
 	}, 10*time.Second, 100*time.Millisecond, "finished messages should be trimmed")
 }
+
+// TestRemoveStaleConsumers: a consumer with nothing pending that hasn't read
+// for a while is removed; one still holding a message is kept.
+func TestRemoveStaleConsumers(t *testing.T) {
+	s := newStack(t, stackOptions{provider: &fakeProvider{}, noWorker: true})
+	ctx := t.Context()
+
+	// "holder" takes a message and keeps it pending; "gone" reads nothing.
+	s.submit(t, `{}`)
+	msgs, err := s.queue.Read(ctx, "holder", 1, time.Second)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+	_, err = s.queue.Read(ctx, "gone", 1, 10*time.Millisecond)
+	require.NoError(t, err)
+
+	time.Sleep(300 * time.Millisecond)
+	n, err := s.queue.RemoveStaleConsumers(ctx, 200*time.Millisecond)
+	require.NoError(t, err)
+	require.Positive(t, n)
+
+	names := map[string]bool{}
+	for _, p := range []job.Priority{job.PriorityHigh, job.PriorityNormal} {
+		cs, err := s.rdb.XInfoConsumers(ctx, queue.StreamName(p), queue.GroupName).Result()
+		require.NoError(t, err)
+		for _, c := range cs {
+			names[c.Name] = true
+		}
+	}
+	require.True(t, names["holder"], "a consumer with a pending message must be kept")
+	require.False(t, names["gone"], "an idle consumer with nothing pending is removed")
+}
