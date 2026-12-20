@@ -6,6 +6,8 @@
 //     (it crashed, was killed, or froze) are taken over and re-queued.
 //  3. Sweeps lost jobs: jobs saved in Postgres that never made it into
 //     Redis (the "dual write" gap) are put on a stream.
+//  4. Trims the streams (every trimEvery), deleting entries that have been
+//     delivered and acknowledged.
 //
 // Every step is idempotent (safe to repeat), so a crash at any point, or
 // two schedulers running at once, can cause duplicate stream messages but
@@ -24,9 +26,14 @@ import (
 	"github.com/hemampandey/relay/internal/queue"
 )
 
-// batchSize caps how many items one tick handles per step, so a huge
-// backlog is worked through in steady chunks instead of one enormous pass.
-const batchSize = 500
+const (
+	// batchSize caps how many items one tick handles per step, so a huge
+	// backlog is worked through in steady chunks instead of one enormous pass.
+	batchSize = 500
+	// trimEvery is how often the streams are trimmed. Trimming isn't urgent,
+	// so there is no need to do it on every tick.
+	trimEvery = 10 * time.Second
+)
 
 // Config lists everything New needs.
 type Config struct {
@@ -65,6 +72,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	ticker := time.NewTicker(s.cfg.Interval)
 	defer ticker.Stop()
 
+	var lastTrim time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -74,6 +82,12 @@ func (s *Scheduler) Run(ctx context.Context) error {
 			s.promoteDue(ctx)
 			s.reclaim(ctx)
 			s.sweep(ctx)
+			if time.Since(lastTrim) >= trimEvery {
+				if err := s.cfg.Queue.Trim(ctx); err != nil {
+					s.logger.Error("trim streams failed", "error", err)
+				}
+				lastTrim = time.Now()
+			}
 		}
 	}
 }

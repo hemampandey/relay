@@ -214,3 +214,38 @@ func (s *stack) requireNothingPending(t *testing.T) {
 		require.Zero(t, pending.Count, "messages left pending on %s", p)
 	}
 }
+
+// TestTrimKeepsUnfinishedMessages checks stream trimming deletes finished
+// messages but never one that is still pending (it may need reclaiming).
+func TestTrimKeepsUnfinishedMessages(t *testing.T) {
+	s := newStack(t, stackOptions{provider: &fakeProvider{}, noWorker: true})
+	stream := queue.StreamName(job.PriorityNormal)
+
+	// One message delivered but never acknowledged (a "crashed" worker)...
+	stuck := s.submit(t, `{}`)
+	msgs, err := s.queue.Read(t.Context(), "crashed-worker", 1, time.Second)
+	require.NoError(t, err)
+	require.Len(t, msgs, 1)
+
+	// ...then 5 jobs that finish normally.
+	s.startWorker(t, "worker")
+	for range 5 {
+		s.waitForState(t, s.submit(t, `{}`), job.StateSucceeded)
+	}
+
+	require.NoError(t, s.queue.Trim(t.Context()))
+	entries, err := s.rdb.XRange(t.Context(), stream, "-", "+").Result()
+	require.NoError(t, err)
+	require.Equal(t, msgs[0].ID, entries[0].ID, "the pending message must survive trimming")
+
+	// Once it is reclaimed and finished, it can go too: after the next trim
+	// at most the last-delivered entry remains.
+	s.waitForState(t, stuck, job.StateSucceeded) // reclaimed after the visibility timeout
+	require.Eventually(t, func() bool {
+		if err := s.queue.Trim(t.Context()); err != nil {
+			return false
+		}
+		n, err := s.rdb.XLen(t.Context(), stream).Result()
+		return err == nil && n <= 1
+	}, 10*time.Second, 100*time.Millisecond, "finished messages should be trimmed")
+}

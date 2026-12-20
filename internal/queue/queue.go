@@ -297,6 +297,52 @@ func (q *Queue) Stats(ctx context.Context) (metrics.QueueStats, error) {
 	return s, nil
 }
 
+// Trim deletes stream entries that are no longer needed, so Redis memory
+// doesn't grow forever. XACK alone does not delete anything: an
+// acknowledged message stays in the stream.
+//
+// An entry can go once it has been delivered AND acknowledged. Delivered
+// means its ID is at or below the group's last-delivered-id; acknowledged
+// means it is not pending. So everything older than the oldest pending
+// entry (or, with nothing pending, the last-delivered entry) is safe to
+// remove: XTRIM MINID removes exactly the entries with smaller IDs.
+//
+// New deliveries only ever have higher IDs, so a message delivered while
+// this runs can never be trimmed by mistake.
+func (q *Queue) Trim(ctx context.Context) error {
+	for _, s := range streams {
+		groups, err := q.rdb.XInfoGroups(ctx, s).Result()
+		if err != nil {
+			return fmt.Errorf("xinfo groups %s: %w", s, err)
+		}
+		minID := ""
+		for _, g := range groups {
+			if g.Name == GroupName {
+				minID = g.LastDeliveredID
+			}
+		}
+		if minID == "" || minID == "0-0" {
+			continue // nothing delivered yet
+		}
+
+		pending, err := q.rdb.XPending(ctx, s, GroupName).Result()
+		if err != nil {
+			return fmt.Errorf("xpending %s: %w", s, err)
+		}
+		if pending.Count > 0 {
+			minID = pending.Lower // oldest message still being worked on
+		}
+
+		// Exact trimming: its cost grows with the number of entries
+		// removed, which is fine every few seconds. (Approximate "~"
+		// trimming is cheaper but only removes whole blocks of entries.)
+		if err := q.rdb.XTrimMinID(ctx, s, minID).Err(); err != nil {
+			return fmt.Errorf("xtrim %s: %w", s, err)
+		}
+	}
+	return nil
+}
+
 // Ping checks that Redis is reachable (used by /readyz).
 func (q *Queue) Ping(ctx context.Context) error {
 	return q.rdb.Ping(ctx).Err()
