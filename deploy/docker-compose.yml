@@ -18,6 +18,8 @@ x-relay-env: &relay-env
   RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
   RELAY_VISIBILITY_TIMEOUT: ${RELAY_VISIBILITY_TIMEOUT:-2m}
   RELAY_SHUTDOWN_TIMEOUT: ${RELAY_SHUTDOWN_TIMEOUT:-30s}
+  # Go profiler on each process's internal port 2112 (off unless exported).
+  RELAY_PPROF: ${RELAY_PPROF:-false}
   # Empty unless you export it: enables the OpenAI provider. The API only
   # uses it to know "openai" is allowed; workers use it to call OpenAI.
   RELAY_OPENAI_API_KEY: ${RELAY_OPENAI_API_KEY:-}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -61,8 +60,9 @@ func run() error {
 	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
 	defer func() { _ = rdb.Close() }()
 
-	// No client-level HTTP timeout: each call gets its own deadline from ctx.
-	httpClient := &http.Client{}
+	// One shared client whose connection pool fits the worker's concurrency
+	// (see provider.NewHTTPClient for why the default is a bottleneck).
+	httpClient := provider.NewHTTPClient(cfg.WorkerConcurrency)
 	providers := []provider.Provider{provider.NewMock(cfg.MockLLMURL, httpClient)}
 	if cfg.OpenAIAPIKey != "" {
 		providers = append(providers, provider.NewOpenAI(cfg.OpenAIAPIKey, cfg.OpenAIBaseURL, httpClient))
