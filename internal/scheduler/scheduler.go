@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/queue"
 )
 
@@ -37,6 +38,7 @@ type Config struct {
 	// SweepAfter: a job queued this long (or scheduled and overdue by this
 	// much) is assumed to be missing from Redis and is enqueued again.
 	SweepAfter time.Duration
+	Metrics    *metrics.Metrics
 	Logger     *slog.Logger
 }
 
@@ -191,6 +193,8 @@ func (s *Scheduler) recover(ctx context.Context, m queue.Message) {
 			if err := s.cfg.Queue.DeadLetter(ctx, j.ID, "worker_lost"); err != nil {
 				log.Error("write to dead-letter stream failed", "error", err)
 			}
+			s.cfg.Metrics.JobsReclaimed.Inc()
+			s.cfg.Metrics.JobsCompleted.WithLabelValues(string(job.StateDead)).Inc()
 			log.Warn("reclaimed job dead-lettered: attempts exhausted", "attempt", j.Attempt)
 			s.ack(ctx, m, log)
 			return
@@ -201,6 +205,7 @@ func (s *Scheduler) recover(ctx context.Context, m queue.Message) {
 			log.Info("not re-queuing reclaimed job", "reason", err)
 			return
 		}
+		s.cfg.Metrics.JobsReclaimed.Inc()
 		log.Warn("worker lost; job re-queued", "attempt", j.Attempt)
 		fallthrough // now queued, so continue exactly like the next case
 

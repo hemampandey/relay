@@ -13,6 +13,7 @@ import (
 
 	"github.com/hemampandey/relay/internal/cost"
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/provider"
 	"github.com/hemampandey/relay/internal/queue"
 	"github.com/hemampandey/relay/internal/ratelimit"
@@ -45,6 +46,7 @@ type Worker struct {
 	limiter         *ratelimit.Limiter
 	tokenReserve    int
 	prices          cost.Table
+	metrics         *metrics.Metrics
 	repo            *job.Repository
 	queue           *queue.Queue
 	providers       map[string]provider.Provider
@@ -72,6 +74,7 @@ type Config struct {
 	OutputTokenReserve int
 	// Prices turns each successful call's token counts into cost_usd.
 	Prices    cost.Table
+	Metrics   *metrics.Metrics
 	Repo      *job.Repository
 	Queue     *queue.Queue
 	Providers []provider.Provider
@@ -94,6 +97,7 @@ func New(cfg Config) *Worker {
 		limiter:         cfg.Limiter,
 		tokenReserve:    cfg.OutputTokenReserve,
 		prices:          cfg.Prices,
+		metrics:         cfg.Metrics,
 		repo:            cfg.Repo,
 		queue:           cfg.Queue,
 		providers:       providers,
@@ -257,6 +261,7 @@ func (w *Worker) handle(ctx context.Context, m queue.Message) {
 		log.Error("save job outcome failed", "error", err)
 		return
 	case runErr == nil:
+		w.completed(j, job.StateSucceeded)
 		log.Info("job succeeded", "tokens_in", resp.TokensIn, "tokens_out", resp.TokensOut, "cost_usd", costUSD)
 	}
 	w.ack(saveCtx, m, log)
@@ -314,13 +319,18 @@ func (w *Worker) fail(ctx context.Context, j job.Job, runErr error, log *slog.Lo
 		if err := w.queue.ScheduleAt(ctx, j.ID, runAt); err != nil {
 			return err
 		}
-		return w.repo.MarkRetrying(ctx, j.ID, j.Attempt, runErr.Error(), runAt)
+		if err := w.repo.MarkRetrying(ctx, j.ID, j.Attempt, runErr.Error(), runAt); err != nil {
+			return err
+		}
+		w.metrics.JobRetries.WithLabelValues(j.Provider, d.Reason).Inc()
+		return nil
 	}
 
 	log.Warn("job failed permanently; moving to dead-letter queue", "retryable", d.Retryable)
 	if err := w.repo.MarkDead(ctx, j.ID, j.Attempt, runErr.Error()); err != nil {
 		return err
 	}
+	w.completed(j, job.StateDead)
 	// Postgres already says "dead", which is what GET /v1/dlq reads, so a
 	// failure to write the DLQ stream is logged rather than treated as fatal.
 	if err := w.queue.DeadLetter(ctx, j.ID, d.Reason); err != nil {
@@ -349,6 +359,7 @@ func (w *Worker) run(ctx context.Context, j job.Job, log *slog.Logger) (provider
 		// We wait for capacity rather than call anyway or drop the job.
 		need := estimateTokens(payload.Prompt) + w.tokenReserve
 		waited, err := w.limiter.Wait(ctx, p.Name(), need)
+		w.metrics.RateLimitWait.WithLabelValues(p.Name()).Observe(waited.Seconds())
 		if err != nil {
 			return provider.CompletionResponse{}, 0, err
 		}
@@ -364,18 +375,23 @@ func (w *Worker) run(ctx context.Context, j job.Job, log *slog.Logger) (provider
 	callCtx, cancel := context.WithTimeout(ctx, w.providerTimeout)
 	defer cancel()
 
+	callStart := time.Now()
 	resp, err := p.Complete(callCtx, provider.CompletionRequest{
 		// Unique per attempt, so a re-run after a crash is distinguishable.
 		RequestID: fmt.Sprintf("%s:%d", j.ID, j.Attempt),
 		Model:     payload.Model,
 		Prompt:    payload.Prompt,
 	})
+	w.metrics.JobDuration.WithLabelValues(p.Name()).Observe(time.Since(callStart).Seconds())
 	w.adapt(ctx, p.Name(), err, log)
 	if err != nil {
 		return provider.CompletionResponse{}, 0, err
 	}
 
 	costUSD, priced := w.prices.Calculate(payload.Model, resp.TokensIn, resp.TokensOut)
+	// Counted here, as soon as the call succeeds: the provider charges for
+	// it even if saving the result later turns out to be stale.
+	w.metrics.CostUSD.WithLabelValues(p.Name(), payload.Model).Add(costUSD)
 	// TODO(me): if `priced` is false, the model is missing from the price
 	// table and this job's cost is silently recorded as $0. Log a warning
 	// (log.Warn) naming the model, so an operator notices and adds a price
@@ -387,23 +403,39 @@ func (w *Worker) run(ctx context.Context, j job.Job, log *slog.Logger) (provider
 // adapt feeds a call's outcome back to the adaptive limiter (AIMD): a 429
 // halves the provider's rate, a success nudges it back up.
 func (w *Worker) adapt(ctx context.Context, providerName string, callErr error, log *slog.Logger) {
-	if w.limiter == nil {
+	var se *provider.StatusError
+	is429 := errors.As(callErr, &se) && se.StatusCode == http.StatusTooManyRequests
+	if is429 {
+		w.metrics.Provider429.WithLabelValues(providerName).Inc()
+	}
+	// Other errors (500s, timeouts) say nothing about rate limits.
+	if w.limiter == nil || (callErr != nil && !is429) {
 		return
 	}
-	var se *provider.StatusError
-	switch {
-	case callErr == nil:
-		if _, err := w.limiter.OnSuccess(ctx, providerName); err != nil {
-			log.Warn("rate limit feedback failed", "error", err)
-		}
-	case errors.As(callErr, &se) && se.StatusCode == http.StatusTooManyRequests:
-		factor, err := w.limiter.OnRateLimited(ctx, providerName)
-		if err != nil {
-			log.Warn("rate limit feedback failed", "error", err)
-			return
-		}
+
+	var factor float64
+	var err error
+	if is429 {
+		factor, err = w.limiter.OnRateLimited(ctx, providerName)
+	} else {
+		factor, err = w.limiter.OnSuccess(ctx, providerName)
+	}
+	if err != nil {
+		log.Warn("rate limit feedback failed", "error", err)
+		return
+	}
+	w.metrics.RateLimitFactor.WithLabelValues(providerName).Set(factor)
+	if is429 {
 		log.Warn("provider returned 429; slowing down", "provider", providerName, "rate_factor", factor)
 	}
+}
+
+// completed records a job reaching a final state.
+func (w *Worker) completed(j job.Job, final job.State) {
+	w.metrics.JobsCompleted.WithLabelValues(string(final)).Inc()
+	// created_at comes from Postgres's clock and time.Now from ours; the
+	// small skew between them doesn't matter for a seconds-scale metric.
+	w.metrics.JobEndToEnd.Observe(time.Since(j.CreatedAt).Seconds())
 }
 
 // estimateTokens uses the rule of thumb that one token is about four

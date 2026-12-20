@@ -23,6 +23,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/hemampandey/relay/internal/job"
+	"github.com/hemampandey/relay/internal/metrics"
 )
 
 // GroupName is the consumer group every worker joins.
@@ -266,6 +267,34 @@ func (q *Queue) DeadLetter(ctx context.Context, jobID, reason string) error {
 		return fmt.Errorf("dead-letter job %s: %w", jobID, err)
 	}
 	return nil
+}
+
+// Stats measures the queue for the relay_queue_depth metrics.
+//
+// XINFO GROUPS reports, per stream and consumer group, "lag" (entries not
+// yet delivered to any consumer: the jobs waiting) and "pending" (entries
+// delivered but not yet acknowledged: the jobs in flight). XLEN would be
+// wrong here, because acknowledged messages stay in the stream.
+func (q *Queue) Stats(ctx context.Context) (metrics.QueueStats, error) {
+	s := metrics.QueueStats{Waiting: map[string]int64{}, InFlight: map[string]int64{}}
+	for _, p := range []job.Priority{job.PriorityHigh, job.PriorityNormal} {
+		groups, err := q.rdb.XInfoGroups(ctx, StreamName(p)).Result()
+		if err != nil {
+			return metrics.QueueStats{}, fmt.Errorf("xinfo groups %s: %w", p, err)
+		}
+		for _, g := range groups {
+			if g.Name == GroupName {
+				s.Waiting[string(p)] = g.Lag
+				s.InFlight[string(p)] = g.Pending
+			}
+		}
+	}
+	delayed, err := q.rdb.ZCard(ctx, DelayedKey).Result()
+	if err != nil {
+		return metrics.QueueStats{}, fmt.Errorf("zcard delayed: %w", err)
+	}
+	s.Delayed = delayed
+	return s, nil
 }
 
 // Ping checks that Redis is reachable (used by /readyz).
