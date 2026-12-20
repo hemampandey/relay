@@ -1,0 +1,11 @@
+rate=500/s achieved=500.0/s p50=0.78ms p95=1.72ms p99=2.19ms failed=0.00% dropped=0
+rate=1000/s achieved=1000.0/s p50=0.58ms p95=0.92ms p99=1.45ms failed=0.00% dropped=0
+rate=2000/s achieved=2000.1/s p50=0.41ms p95=0.76ms p99=1.41ms failed=0.00% dropped=0
+rate=3000/s achieved=2999.7/s p50=0.40ms p95=0.76ms p99=1.93ms failed=0.00% dropped=0
+rate=4000/s achieved=3999.8/s p50=0.33ms p95=0.70ms p99=2.88ms failed=0.00% dropped=0
+rate=5000/s achieved=4999.8/s p50=0.44ms p95=0.86ms p99=4.45ms failed=0.00% dropped=0
+rate=6000/s achieved=5999.8/s p50=0.47ms p95=1.02ms p99=6.11ms failed=0.00% dropped=0
+rate=8000/s achieved=7999.2/s p50=0.56ms p95=3.79ms p99=15.16ms failed=0.00% dropped=0
+rate=10000/s achieved=9995.5/s p50=0.73ms p95=20.38ms p99=47.53ms failed=0.00% dropped=0
+rate=12000/s achieved=11912.8/s p50=11.41ms p95=180.41ms p99=301.94ms failed=0.00% dropped=1676
+p99 above 50ms (or requests dropped) at 12000/s: stopping
