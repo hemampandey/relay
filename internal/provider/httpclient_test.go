@@ -55,8 +55,15 @@ func TestHTTPClientReusesConnections(t *testing.T) {
 	t.Logf("TCP connections opened for %d requests: default client %d, tuned client %d",
 		concurrency*rounds, withDefault, withTuned)
 
-	// The tuned client opens one connection per concurrent call and then
-	// reuses them; the default keeps only 2 and keeps re-dialling the rest.
-	require.LessOrEqual(t, withTuned, int64(concurrency))
+	// The tuned client opens about one connection per concurrent call and
+	// then reuses them; the default keeps only 2 and re-dials the rest.
+	//
+	// The bound is 2x concurrency, not exactly concurrency: a connection
+	// goes back to the pool asynchronously after its response body is
+	// closed, so on a slow machine (a 2-4 CPU CI runner) the next round
+	// can start before every connection is back and dial a few extra.
+	// Over 100 runs on 2 CPUs the worst case was 46 (tuned) against 571
+	// (default), so the gap this test protects stays more than 10x.
+	require.LessOrEqual(t, withTuned, int64(2*concurrency))
 	require.Greater(t, withDefault, int64(5*concurrency))
 }
