@@ -13,3 +13,4 @@ MOCK_RPM=0
 MOCK_TIMEOUT_RATE=0
 RELAY_LOG_LEVEL=info
 RELAY_RATE_LIMITS=mock:0:0
+# correction added afterwards: the overhead scenario overrode these with MOCK_LATENCY=0s RELAY_WORKER_CONCURRENCY=32 after this file was written (see each line in overhead.txt)

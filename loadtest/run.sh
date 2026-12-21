@@ -125,6 +125,8 @@ overhead() {
   local count=${OVERHEAD_JOBS:-10000}
   echo "== Scenario 3: per-job overhead (1 worker x 32 concurrent, instant mock, $count jobs)"
   export MOCK_LATENCY=0s RELAY_WORKER_CONCURRENCY=32
+  # settings.txt was written before this override, so record it there too.
+  echo "overhead scenario overrides: MOCK_LATENCY=0s RELAY_WORKER_CONCURRENCY=32" >> "$OUT/settings.txt"
   $COMPOSE up -d --wait postgres redis mockllm api scheduler >/dev/null 2>&1
   for i in 1 2 3 4 5; do # five runs, to see how much results vary
     drain 1 "$count" overhead.txt

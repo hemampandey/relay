@@ -1,0 +1,4 @@
+workers=1 concurrency=4 jobs=4000 seconds=107.81 jobs_per_sec=37.1 worker_cpu_seconds=4.88
+workers=2 concurrency=4 jobs=4000 seconds=54.28 jobs_per_sec=73.7 worker_cpu_seconds=n/a
+workers=4 concurrency=4 jobs=4000 seconds=27.28 jobs_per_sec=146.6 worker_cpu_seconds=n/a
+workers=8 concurrency=4 jobs=4000 seconds=14.40 jobs_per_sec=277.9 worker_cpu_seconds=n/a
