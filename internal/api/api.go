@@ -17,6 +17,7 @@ import (
 	"github.com/hemampandey/relay/internal/job"
 	"github.com/hemampandey/relay/internal/metrics"
 	"github.com/hemampandey/relay/internal/queue"
+	"github.com/hemampandey/relay/internal/ui"
 )
 
 const (
@@ -88,6 +89,12 @@ func (s *Server) Routes() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(s.observe)
 
+	// The web dashboard, at the site root. It calls the /v1 API below
+	// like any other client.
+	dashboard := ui.New()
+	r.Get("/", dashboard.Index)
+	r.Get("/assets/*", dashboard.Assets)
+
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
 	r.Method(http.MethodGet, "/metrics", s.metrics.Handler())
@@ -96,7 +103,9 @@ func (s *Server) Routes() http.Handler {
 	r.Route("/v1", func(r chi.Router) {
 		r.Use(s.requireAPIKey)
 		r.Post("/jobs", s.handleSubmit)
+		r.Get("/jobs", s.handleList)
 		r.Get("/jobs/{id}", s.handleGet)
+		r.Get("/stats", s.handleStats)
 		r.Post("/jobs/{id}/cancel", s.handleCancel)
 		r.Get("/dlq", s.handleListDLQ)
 		r.Post("/dlq/{id}/retry", s.handleRetryDLQ)

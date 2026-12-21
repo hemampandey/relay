@@ -111,3 +111,22 @@ func TestSubmitRejectsBadJSON(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, rec.Body.String(), "unknown field")
 }
+
+func TestListRejectsBadFilters(t *testing.T) {
+	t.Parallel()
+	for _, q := range []string{"?state=lost", "?limit=0", "?limit=101", "?limit=ten"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/jobs"+q, nil)
+		req.Header.Set("X-API-Key", "secret-key")
+		rec := httptest.NewRecorder()
+		newTestServer().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, q)
+	}
+}
+
+func TestDashboardIsServedAtRoot(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	newTestServer().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Header().Get("Content-Type"), "text/html")
+}

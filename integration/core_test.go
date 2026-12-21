@@ -110,3 +110,51 @@ func (s *stack) send(ctx context.Context, method, path, apiKey, body string, hea
 	respBody, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, resp.Header, respBody, err
 }
+
+// TestListAndStats covers the two endpoints the dashboard is built on.
+func TestListAndStats(t *testing.T) {
+	s := newStack(t, stackOptions{provider: &fakeProvider{}})
+
+	a := s.submit(t, `{}`)
+	b := s.submit(t, `{"run_at": "`+time.Now().Add(time.Hour).Format(time.RFC3339)+`"}`)
+	s.waitForState(t, a, job.StateSucceeded)
+
+	// Another client's job must not appear in this client's list or counts.
+	code, _, _, err := s.send(t.Context(), http.MethodPost, "/v1/jobs", "other-secret",
+		`{"type":"llm.completion","provider":"mock","payload":{"model":"m","prompt":"p"}}`, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, code)
+
+	code, body := s.do(t, http.MethodGet, "/v1/jobs", testAPIKey, "")
+	require.Equal(t, http.StatusOK, code)
+	var list struct {
+		Jobs []struct {
+			ID    string    `json:"id"`
+			State job.State `json:"state"`
+		} `json:"jobs"`
+	}
+	require.NoError(t, json.Unmarshal(body, &list))
+	require.Len(t, list.Jobs, 2)
+	require.Equal(t, b, list.Jobs[0].ID, "newest first")
+
+	code, body = s.do(t, http.MethodGet, "/v1/jobs?state=scheduled", testAPIKey, "")
+	require.Equal(t, http.StatusOK, code)
+	require.NoError(t, json.Unmarshal(body, &list))
+	require.Len(t, list.Jobs, 1)
+	require.Equal(t, job.StateScheduled, list.Jobs[0].State)
+
+	code, body = s.do(t, http.MethodGet, "/v1/stats", testAPIKey, "")
+	require.Equal(t, http.StatusOK, code)
+	var stats struct {
+		Jobs      map[job.State]int       `json:"jobs_last_24h"`
+		Providers []string                `json:"providers"`
+		Queue     struct{ Delayed int64 } `json:"queue"`
+	}
+	require.NoError(t, json.Unmarshal(body, &stats))
+	require.Equal(t, 1, stats.Jobs[job.StateSucceeded])
+	require.Equal(t, 1, stats.Jobs[job.StateScheduled])
+	require.Equal(t, 0, stats.Jobs[job.StateDead], "every state is present, zeros included")
+	require.Len(t, stats.Jobs, 7)
+	require.Equal(t, []string{"mock"}, stats.Providers)
+	require.EqualValues(t, 1, stats.Queue.Delayed, "the scheduled job waits in the delayed set")
+}

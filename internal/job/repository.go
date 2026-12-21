@@ -288,6 +288,51 @@ func (r *Repository) ListDead(ctx context.Context, apiKeyID string, limit int) (
 	return jobs, nil
 }
 
+// List returns a client's most recent jobs, newest first. If state is not
+// empty, only jobs in that state are returned.
+func (r *Repository) List(ctx context.Context, apiKeyID string, state State, limit int) ([]Job, error) {
+	// ($2 = '' OR state = $2) applies the filter only when one was given,
+	// so a single query (and a single prepared plan) serves both cases.
+	rows, err := r.pool.Query(ctx, `
+		SELECT `+columns+` FROM jobs
+		WHERE api_key_id = $1 AND ($2 = '' OR state = $2)
+		ORDER BY created_at DESC
+		LIMIT $3`, apiKeyID, string(state), limit)
+	if err != nil {
+		return nil, fmt.Errorf("list jobs: %w", err)
+	}
+	jobs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Job, error) {
+		return scanJob(row)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// CountByState counts a client's jobs created since `since`, per state.
+func (r *Repository) CountByState(ctx context.Context, apiKeyID string, since time.Time) (map[State]int, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT state, count(*) FROM jobs
+		WHERE api_key_id = $1 AND created_at >= $2
+		GROUP BY state`, apiKeyID, since)
+	if err != nil {
+		return nil, fmt.Errorf("count jobs: %w", err)
+	}
+	defer rows.Close()
+
+	counts := map[State]int{}
+	for rows.Next() {
+		var s State
+		var n int
+		if err := rows.Scan(&s, &n); err != nil {
+			return nil, fmt.Errorf("count jobs: %w", err)
+		}
+		counts[s] = n
+	}
+	return counts, rows.Err()
+}
+
 // transition runs a conditional UPDATE ... RETURNING and maps "no row
 // matched" to ErrNotClaimable.
 func (r *Repository) transition(ctx context.Context, sql string, args ...any) (Job, error) {
