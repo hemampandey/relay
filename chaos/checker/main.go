@@ -50,6 +50,7 @@ type Report struct {
 	// Guarantee 2: one valid result per succeeded job.
 	SucceededWithoutResult  int `json:"succeeded_without_result"`
 	ResultWithoutProviderOK int `json:"result_not_backed_by_a_successful_call"`
+	OverAttempted           int `json:"jobs_over_max_attempts"`
 
 	// Guarantee 3: Redis drained.
 	Waiting  int64 `json:"redis_waiting"`
@@ -168,12 +169,12 @@ func check(ctx context.Context, dbURL, redisAddr, mockURL string, expect int) (R
 			r.NotFinal++
 		}
 
-		// TODO(me): add a check that no job ran more attempts than allowed:
-		// if attempt > maxAttempts, count it in a new Report field
-		// `OverAttempted int `json:"jobs_over_max_attempts"``, and add a
-		// failure for it below, like the others. (maxAttempts is already
-		// read; the `_ = maxAttempts` line only exists so this compiles.)
-		_ = maxAttempts
+		// No job may run more attempts than it was allowed. A reclaimed
+		// job's attempt counter keeps climbing, so a bug in reclaiming or
+		// retrying would show up here as attempt > max_attempts.
+		if attempt > maxAttempts {
+			r.OverAttempted++
+		}
 
 		if executions[id] > 1 {
 			r.JobsExecutedMoreThanOnce++
@@ -217,6 +218,7 @@ func check(ctx context.Context, dbURL, redisAddr, mockURL string, expect int) (R
 	fail(r.NotFinal > 0, "%d jobs are not in a final state", r.NotFinal)
 	fail(r.SucceededWithoutResult > 0, "%d succeeded jobs have no result", r.SucceededWithoutResult)
 	fail(r.ResultWithoutProviderOK > 0, "%d results don't match a successful provider call for that attempt", r.ResultWithoutProviderOK)
+	fail(r.OverAttempted > 0, "%d jobs ran more attempts than their max_attempts", r.OverAttempted)
 	fail(r.Waiting+r.InFlight+r.Delayed > 0, "Redis still holds %d waiting, %d in-flight and %d delayed jobs", r.Waiting, r.InFlight, r.Delayed)
 	r.Passed = len(r.Failures) == 0
 	return r, nil
@@ -271,13 +273,14 @@ Lost (missing or stuck):   %d
 Dead (failed permanently): %d   %v
 Succeeded without result:  %d
 Result not from a successful call for its attempt: %d
+Jobs over max_attempts:    %d
 Redis left over:           waiting %d, in flight %d, delayed %d
 
 Provider calls:            %d   %v
 Jobs executed more than once: %d of %d (%.3f%%), %d extra executions
 `,
 		verdict, r.Expected, r.InDB, r.States, r.LostTotal, r.DeadJobs, r.DeadReason,
-		r.SucceededWithoutResult, r.ResultWithoutProviderOK, r.Waiting, r.InFlight, r.Delayed,
+		r.SucceededWithoutResult, r.ResultWithoutProviderOK, r.OverAttempted, r.Waiting, r.InFlight, r.Delayed,
 		r.ProviderCalls, r.CallsByOutcome, r.JobsExecutedMoreThanOnce, r.InDB, 100*r.DuplicateExecutionRate, r.ExtraExecutions)
 	for _, f := range r.Failures {
 		fmt.Println("FAIL:", f)
