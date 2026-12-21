@@ -172,11 +172,16 @@ pprof on a worker running 32 jobs at once showed ~46% of its CPU in
 connections per host, so 30 of 32 connections were closed and re-dialled on
 every call (and against HTTPS, each one would be a TLS handshake). I sized the
 pool to the worker's concurrency (`provider.NewHTTPClient`). A test counts
-connections: 555 opened before, 31 after, for 640 requests. Throughput rose
-6.6%, less than the CPU saving suggests, because that scenario is bound by
-network round trips, not CPU.
+connections: 555 opened before, 31 after, for 640 requests.
 
-Two lessons came with it:
+Measured end to end over 5 runs each, worker CPU per job fell 11%, while
+throughput didn't change beyond noise: that scenario is bound by network round
+trips, not CPU. So the profile had overstated the saving, and I report the
+measured 11%, not the 46%.
+
+Three lessons came with it:
+- An early 3-round comparison showed +6.6% throughput. A 5-run comparison
+  didn't back it up, so I dropped the claim. Small samples mislead.
 - The first "after" run looked **2× slower**. I ran a 2×2 experiment and found
   my benchmark was flawed: `TRUNCATE` left stale Postgres statistics.
 - The new test was **flaky on CI**. Connections return to the pool

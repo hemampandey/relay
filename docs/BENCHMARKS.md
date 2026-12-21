@@ -3,8 +3,7 @@
 Every number below comes from a run recorded in [`loadtest/results/`](../loadtest/results/),
 where the raw k6 summaries, runner output and settings for each run are
 committed. The tables were generated from those files, not typed by hand.
-Rows marked **TODO** have not been measured yet: run the command shown and
-fill them in from the result file.
+Each table names the result directory it came from.
 
 ## Setup
 
@@ -83,15 +82,20 @@ worker can do at most 4 / 0.1 s = **40 jobs/s**. Throughput is measured from
 the jobs' own timestamps (first start to last finish), so worker start-up time
 is excluded.
 
-| Workers | Theoretical max | Baseline jobs/s | Speed-up | After-fix jobs/s |
-|---|---|---|---|---|
-| 1 | 40 | 37.4 | 1.00x | 37.0 |
-| 2 | 80 | 72.9 | 1.95x | _TODO: run `./loadtest/run.sh scaling after`_ |
-| 4 | 160 | 145.3 | 3.89x | _TODO: run `./loadtest/run.sh scaling after`_ |
-| 8 | 320 | 288.8 | 7.72x | _TODO: run `./loadtest/run.sh scaling after`_ |
+| Workers | Theoretical max | Before the fix: jobs/s | Speed-up | After the fix: jobs/s | Speed-up |
+|---|---|---|---|---|---|
+| 1 | 40 | 37.4 | 1.00x | 37.1 | 1.00x |
+| 2 | 80 | 72.9 | 1.95x | 73.7 | 1.99x |
+| 4 | 160 | 145.3 | 3.89x | 146.6 | 3.95x |
+| 8 | 320 | 288.8 | 7.72x | 277.9 | 7.49x |
 
-**Result:** scaling is close to linear: 8 workers are 7.7x faster than one,
-and each worker reaches about 92% of its theoretical 40 jobs/s. The missing
+Before: `loadtest/results/baseline/`. After the HTTP pool fix (Scenario 3):
+`loadtest/results/after-fix/` (commit `1c1b958`).
+
+**Result:** scaling is close to linear: 8 workers are 7.7x faster than one
+before the fix and 7.5x after it, and each worker reaches about 92% of its
+theoretical 40 jobs/s. The fix makes no visible difference here, as expected:
+this scenario is limited by the 100 ms LLM wait. The missing
 8% is Relay's own per-job work (Redis and Postgres round trips), which this
 scenario hides behind the 100 ms LLM wait. Scenario 3 removes that wait.
 
@@ -126,30 +130,38 @@ server for 640 requests, 32 at a time:
 
 ### Before and after
 
-Worker **before** the fix (`loadtest/results/pool-before/`, with `ANALYZE`):
+Five runs each, same runner, statistics analyzed before every run.
+Before: worker image built from commit `80b26ce`
+(`loadtest/results/pool-before/`). After: commit `1c1b958`
+(`loadtest/results/after-fix/`). "Worker CPU-s" is the CPU time the worker
+container used to finish 10,000 jobs, read from Docker's stats.
 
-| Run | Jobs/s | Worker CPU-seconds per 10,000 jobs |
-|---|---|---|
-| 1 | 7391.1 | 2.13 |
-| 2 | 7423.2 | 2.19 |
-| 3 | 7287.4 | 2.17 |
-| 4 | 7625.3 | 2.08 |
-| 5 | 7463.8 | 2.12 |
-| **mean** | **7438** | **2.14** |
+| Run | Before: jobs/s | Before: worker CPU-s | After: jobs/s | After: worker CPU-s |
+|---|---|---|---|---|
+| 1 | 7391.1 | 2.13 | 7057.5 | 2.04 |
+| 2 | 7423.2 | 2.19 | 7836.7 | 1.83 |
+| 3 | 7287.4 | 2.17 | 7384.1 | 1.95 |
+| 4 | 7625.3 | 2.08 | 7906.2 | 1.83 |
+| 5 | 7463.8 | 2.12 | 6610.0 | 1.9 |
+| **mean** | **7438** | **2.14** | **7359** | **1.91** |
 
-Worker **after** the fix: **TODO**. Run `./loadtest/run.sh overhead after`
-and copy the five rows from `loadtest/results/after/overhead.txt` here,
-including `worker_cpu_seconds`.
+**Result, honestly stated:**
 
-Throughput from the controlled A/B experiment below (statistics analyzed,
-3 rounds each): **before 7,437 jobs/s, after 7,931 jobs/s (+6.6%)**.
+- **Worker CPU per job fell 11%** (2.14 → 1.91 CPU-seconds per
+  10,000 jobs), consistently across runs.
+- **Throughput did not measurably change.** The means (7,438 vs 7,359 jobs/s) are
+  well inside each other's range (7,287–7,625 before, 6,610–7,906 after).
+  An earlier 3-round A/B experiment had suggested +6.6%; the larger 5-run
+  comparison doesn't support it, so that claim was dropped.
+- **The profile overstated the saving.** About 46% of the worker's sampled CPU
+  was attributed to stacks under `dial`, yet removing the dials saved
+  11% of measured CPU. The end-to-end measurement is the number to quote.
 
-**Analysis.** The fix removes almost half of the worker's CPU work, but
-throughput rises only ~7%. That is because throughput in this scenario is
-limited mostly by *waiting* (about 5 sequential network round trips per job:
-read, claim, call, save, acknowledge), not by CPU. The real gain is CPU per
-job, which is what the TODO row will show, and fewer connections and TLS
-handshakes against a real provider.
+Throughput is flat because this scenario is limited mostly by *waiting*: each
+job makes about five sequential network round trips (read, claim, call,
+save, acknowledge), and saving CPU doesn't shorten waits. The fix's value is
+less CPU per job, 18x fewer connections, and, against a real HTTPS provider,
+far fewer TLS handshakes.
 
 ## Chaos test: 100,000 jobs while workers are killed
 

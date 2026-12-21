@@ -21,7 +21,7 @@ raw data and analysis.
 | **Chaos test** | 100,000 jobs, a worker SIGKILLed every ~11 s (26 kills), 5% provider errors and 2% rate limits: **0 jobs lost**, 0 double-recorded results, **0.18% of jobs executed twice** (at-least-once delivery), 341 jobs/s sustained |
 | **API** | Accepts **6,000+ jobs/s with p99 latency under 10 ms** |
 | **Scaling** | 1 → 8 workers: **7.7x** throughput (37 → 289 jobs/s, LLM at 100 ms per call) |
-| **Optimization** | pprof found 46% of worker CPU spent opening TCP connections; pooling them cut connections **555 → 31** per 640 calls |
+| **Optimization** | pprof traced worker CPU to re-opening TCP connections on every LLM call; pooling them cut connections **555 → 31** per 640 calls and worker **CPU per job by 11%** |
 
 ![Grafana during the 100k-job chaos run: throughput steady near 370 jobs/s while the queue drains from 94k to 0; 185 jobs reclaimed from killed workers, 0 dead](docs/images/grafana-chaos-run.jpg)
 
