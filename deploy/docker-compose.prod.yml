@@ -1,0 +1,139 @@
+# Production stack. Unlike docker-compose.yml (development), it builds
+# nothing: it runs the images CI pushed to GitHub Container Registry, and
+# every secret comes from the environment (normally deploy/.env on the
+# server, which is never committed). See docs/deploy.md.
+#
+#   RELAY_VERSION=<git sha> docker compose -f deploy/docker-compose.prod.yml up -d
+#
+# Differences from development:
+#   - images pulled from GHCR, pinned to a version (RELAY_VERSION)
+#   - required secrets: Compose refuses to start if they are missing
+#   - only the API (and Grafana, with a login) are reachable from outside;
+#     Postgres, Redis, Prometheus and the workers stay on the private network
+#   - restart: unless-stopped, so services come back after a crash or reboot
+#   - Grafana requires a login (no anonymous access)
+
+name: relay
+
+x-relay-env: &relay-env
+  # ${VAR:?message} makes Compose stop with that message if VAR is unset.
+  RELAY_DATABASE_URL: postgres://relay:${RELAY_PG_PASSWORD:?set RELAY_PG_PASSWORD in deploy/.env}@postgres:5432/relay?sslmode=disable
+  RELAY_REDIS_ADDR: redis:6379
+  RELAY_LOG_LEVEL: ${RELAY_LOG_LEVEL:-info}
+  RELAY_OPENAI_API_KEY: ${RELAY_OPENAI_API_KEY:-}
+  RELAY_RATE_LIMITS: ${RELAY_RATE_LIMITS:-mock:3000:2000000}
+  RELAY_PRICES: ${RELAY_PRICES:-}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: relay
+      POSTGRES_PASSWORD: ${RELAY_PG_PASSWORD:?set RELAY_PG_PASSWORD in deploy/.env}
+      POSTGRES_DB: relay
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    image: migrate/migrate:v4.18.3
+    profiles: ["tools"] # run explicitly: docker compose ... run --rm migrate up
+    volumes:
+      - ../migrations:/migrations:ro
+    entrypoint:
+      - migrate
+      - -path=/migrations
+      - -database=postgres://relay:${RELAY_PG_PASSWORD:?set RELAY_PG_PASSWORD in deploy/.env}@postgres:5432/relay?sslmode=disable
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # The mock LLM stays in production so the deployment can be demoed without
+  # paying for a real provider. Jobs only reach OpenAI if RELAY_OPENAI_API_KEY
+  # is set AND they ask for provider "openai".
+  mockllm:
+    image: ${RELAY_IMAGE_PREFIX:-ghcr.io/hemampandey/relay}-mockllm:${RELAY_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      MOCK_LATENCY: ${MOCK_LATENCY:-500ms}
+      MOCK_LATENCY_JITTER: ${MOCK_LATENCY_JITTER:-200ms}
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0.02}
+      MOCK_429_RATE: ${MOCK_429_RATE:-0.01}
+
+  api:
+    image: ${RELAY_IMAGE_PREFIX:-ghcr.io/hemampandey/relay}-api:${RELAY_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      <<: *relay-env
+      RELAY_API_KEYS: ${RELAY_API_KEYS:?set RELAY_API_KEYS in deploy/.env}
+    ports:
+      - "${RELAY_HTTP_PORT:-8080}:8080"
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  worker:
+    image: ${RELAY_IMAGE_PREFIX:-ghcr.io/hemampandey/relay}-worker:${RELAY_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      <<: *relay-env
+      RELAY_MOCKLLM_URL: http://mockllm:9000
+      RELAY_WORKER_CONCURRENCY: ${RELAY_WORKER_CONCURRENCY:-8}
+    deploy:
+      replicas: ${RELAY_WORKERS:-3}
+    stop_grace_period: 40s # longer than RELAY_SHUTDOWN_TIMEOUT (30s)
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  scheduler:
+    image: ${RELAY_IMAGE_PREFIX:-ghcr.io/hemampandey/relay}-scheduler:${RELAY_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      <<: *relay-env
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in deploy/.env}
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/relay.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      - prometheus
+
+volumes:
+  pgdata:
+  redisdata:
+  promdata:
