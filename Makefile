@@ -11,7 +11,7 @@ up: ## Build and start the whole stack (databases, api, workers, scheduler, mock
 	$(COMPOSE) up -d --wait postgres redis
 	$(MAKE) migrate
 	$(COMPOSE) up -d --build --wait mockllm api worker scheduler prometheus grafana
-	@echo "API http://localhost:8080 | Grafana http://localhost:3000 | Prometheus http://localhost:9090"
+	@echo "Dashboard + API http://localhost:8080 | Grafana http://localhost:3000 | Prometheus http://localhost:9090"
 
 down: ## Stop the stack (data is kept)
 	$(COMPOSE) down

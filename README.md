@@ -78,6 +78,8 @@ by the scheduler and run again.
 - **Cost tracking** per job from a per-model price table.
 - **Observability:** Prometheus metrics from every process, a provisioned
   Grafana dashboard, structured JSON logs with `job_id`, `attempt` and `worker`.
+- **Web dashboard**, built into the API: submit and track jobs, browse and
+  cancel them, retry failed ones, and copy examples for connecting your own app.
 
 ## Quickstart
 
@@ -88,8 +90,16 @@ workers, the scheduler, a mock LLM, Prometheus and Grafana:
 make up
 ```
 
-Then open Grafana at http://localhost:3000 (dashboard "Relay", no login needed
-locally).
+Then open **the dashboard at http://localhost:8080** (enter the local
+development key `dev-secret-key`) and Grafana at http://localhost:3000
+(dashboard "Relay", no login needed locally).
+
+![The Relay dashboard: the job lifecycle drawn as a transit line with live counts per state; a tracked job's marker has reached Succeeded](docs/images/dashboard.jpg)
+
+*The dashboard draws the job lifecycle as a transit line. Each state is a
+station with a live count; retries loop back to Queued; failed and cancelled
+jobs end on sidings. A submitted job's marker moves along the line as its
+state changes.*
 
 **Submit a job** (the local development API key is `dev-secret-key`):
 
@@ -125,11 +135,14 @@ curl -s localhost:8080/v1/jobs/<id> -H 'X-API-Key: dev-secret-key'
 |---|---|---|
 | `POST` | `/v1/jobs` | Submit a job; `202 Accepted` with its ID. Optional `Idempotency-Key` header, `priority`, `max_attempts` (1–20), `run_at` |
 | `GET` | `/v1/jobs/{id}` | Status, attempts, result or error, tokens, cost |
+| `GET` | `/v1/jobs` | Your recent jobs, newest first. Optional `state` and `limit` (1–100) |
 | `POST` | `/v1/jobs/{id}/cancel` | Cancel a job that hasn't started |
+| `GET` | `/v1/stats` | Your jobs per state (last 24 h), queue depth, enabled providers |
 | `GET` | `/v1/dlq` | List your dead-lettered jobs |
 | `POST` | `/v1/dlq/{id}/retry` | Send a dead job back to the queue with a fresh set of attempts |
 | `GET` | `/healthz`, `/readyz` | Liveness; readiness checks Postgres and Redis |
 | `GET` | `/metrics` | Prometheus metrics |
+| `GET` | `/` | The web dashboard |
 
 All settings are environment variables; see [`.env.example`](.env.example).
 
@@ -155,6 +168,7 @@ push and pull request.
 cmd/            api, worker, scheduler and mockllm entry points
 internal/
   api/          HTTP handlers, auth, validation, request metrics
+  ui/           the web dashboard (HTML, CSS, JS embedded in the API binary)
   job/          job model, state machine, Postgres repository
   queue/        Redis Streams, delayed set, dead-letter stream, reclaiming
   worker/       job execution, heartbeats, graceful shutdown
