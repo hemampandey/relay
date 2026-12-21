@@ -1,0 +1,12 @@
+Relay chaos check: PASSED
+
+Jobs submitted:            100000
+Jobs in Postgres:          100000   map[succeeded:100000]
+Lost (missing or stuck):   0
+Dead (failed permanently): 0   map[]
+Succeeded without result:  0
+Result not from a successful call for its attempt: 0
+Redis left over:           waiting 0, in flight 0, delayed 0
+
+Provider calls:            107644   map[client_gone:176 error:5328 ok:100006 rate_limited:2134]
+Jobs executed more than once: 182 of 100000 (0.182%), 182 extra executions

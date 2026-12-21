@@ -1,0 +1,31 @@
+[13:13:48] building images and starting the stack
+[13:14:11] submitting 100000 jobs
+[13:14:23] t=10s killed relay-worker-1 (kill #1) | stored 100000/100000, not final: 95864
+[13:14:34] t=22s killed relay-worker-2 (kill #2) | stored 100000/100000, not final: 91559
+[13:14:45] t=33s killed relay-worker-6 (kill #3) | stored 100000/100000, not final: 87162
+[13:14:57] t=44s killed relay-worker-8 (kill #4) | stored 100000/100000, not final: 82792
+[13:15:08] t=56s killed relay-worker-4 (kill #5) | stored 100000/100000, not final: 78515
+[13:15:19] t=67s killed relay-worker-7 (kill #6) | stored 100000/100000, not final: 74141
+[13:15:31] t=78s killed relay-worker-3 (kill #7) | stored 100000/100000, not final: 69850
+[13:15:42] t=90s killed relay-worker-5 (kill #8) | stored 100000/100000, not final: 65547
+[13:15:53] t=101s killed relay-worker-10 (kill #9) | stored 100000/100000, not final: 61201
+[13:16:05] t=112s killed relay-worker-11 (kill #10) | stored 100000/100000, not final: 56859
+[13:16:16] t=124s killed relay-worker-9 (kill #11) | stored 100000/100000, not final: 52601
+[13:16:27] t=135s killed relay-worker-13 (kill #12) | stored 100000/100000, not final: 48340
+[13:16:38] t=146s killed relay-worker-14 (kill #13) | stored 100000/100000, not final: 43954
+[13:16:50] t=157s killed relay-worker-12 (kill #14) | stored 100000/100000, not final: 39641
+[13:17:01] t=169s killed relay-worker-16 (kill #15) | stored 100000/100000, not final: 35354
+[13:17:12] t=180s killed relay-worker-17 (kill #16) | stored 100000/100000, not final: 31006
+[13:17:23] t=191s killed relay-worker-20 (kill #17) | stored 100000/100000, not final: 26708
+[13:17:34] t=202s killed relay-worker-15 (kill #18) | stored 100000/100000, not final: 22424
+[13:17:46] t=213s killed relay-worker-19 (kill #19) | stored 100000/100000, not final: 18076
+[13:17:57] t=225s killed relay-worker-18 (kill #20) | stored 100000/100000, not final: 13750
+[13:18:08] t=236s killed relay-worker-21 (kill #21) | stored 100000/100000, not final: 9456
+[13:18:19] t=247s killed relay-worker-20 (kill #22) | stored 100000/100000, not final: 5153
+[13:18:30] t=258s killed relay-worker-22 (kill #23) | stored 100000/100000, not final: 841
+[13:18:42] t=269s killed relay-worker-23 (kill #24) | stored 100000/100000, not final: 16
+[13:18:53] t=281s killed relay-worker-24 (kill #25) | stored 100000/100000, not final: 8
+[13:19:04] t=292s killed relay-worker-27 (kill #26) | stored 100000/100000, not final: 0
+[13:19:04] all jobs final after 293s and 26 worker kills; letting acknowledgements settle
+[13:19:09] running the checker
+[13:19:11] results in chaos/results/run-100k (checker exit code 0)

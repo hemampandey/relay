@@ -151,6 +151,47 @@ read, claim, call, save, acknowledge), not by CPU. The real gain is CPU per
 job, which is what the TODO row will show, and fewer connections and TLS
 handshakes against a real provider.
 
+## Chaos test: 100,000 jobs while workers are killed
+
+[`chaos/run.sh`](../chaos/run.sh) submits 100,000 jobs to 5 workers and, every
+10 seconds, kills a random worker with `docker kill` (SIGKILL: no graceful
+shutdown, no cleanup) and starts a fresh replacement. When every job is final,
+[`chaos/checker`](../chaos/checker/main.go) checks Postgres, Redis and the mock
+LLM's log of every request it received. Raw output:
+[`chaos/results/run-100k/`](../chaos/results/run-100k/) (commit `b0b2e1a`).
+
+Settings: mock LLM 100 ms ± 30 ms per call, **5% HTTP 500s and 2% HTTP 429s**;
+8 concurrent jobs per worker; visibility timeout 30 s (instead of the default
+2 minutes, so killed workers' jobs are reclaimed within the run).
+
+| Check | Result |
+|---|---|
+| Jobs submitted / stored in Postgres | 100,000 / 100,000 |
+| Final states | 100,000 succeeded |
+| Workers killed during the run | 26 over 293 s |
+| **Jobs lost** (missing, or stuck before a final state) | **0** |
+| Succeeded jobs without a result | 0 |
+| Results not backed by a successful provider call for that attempt | 0 |
+| Left in Redis (waiting / in flight / delayed) | 0 / 0 / 0 |
+| Provider calls | 107,644: 100,006 ok, 5,328 errors, 2,134 rate-limited, 176 cut off by a kill |
+| **Jobs executed more than once** | **182 of 100,000 (0.182%)** |
+| Throughput while being killed | 341 jobs/s (100,000 jobs in 293 s) |
+
+**Verdict: PASSED.** No job was lost, and each
+succeeded job's stored result came from a provider call that really succeeded
+for the attempt Postgres recorded.
+
+**Duplicate executions, explained.** Delivery is at-least-once, so a crash can
+make the provider do a job's work twice. Here that happened to
+182 jobs: 176 were in the middle of a
+provider call when their worker was killed, and 6 had
+received a successful answer but were killed before saving it. All of them were
+reclaimed and run again, and in every case only one result was recorded:
+conditional updates (`WHERE attempt = $n`) make a stale attempt's result
+impossible to save. The cost is the extra provider calls, about
+0.18% of jobs in this run; the guarantee is no lost
+work and no double-recorded results.
+
 ## A benchmark flaw found along the way: stale Postgres statistics
 
 The first "after" run reported **3,400 jobs/s**, apparently half the

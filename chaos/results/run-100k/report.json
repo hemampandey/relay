@@ -1,0 +1,29 @@
+{
+  "expected_jobs": 100000,
+  "jobs_in_postgres": 100000,
+  "jobs_by_state": {
+    "succeeded": 100000
+  },
+  "missing_jobs": 0,
+  "jobs_not_final": 0,
+  "lost_jobs": 0,
+  "dead_jobs": 0,
+  "dead_by_error": {},
+  "succeeded_without_result": 0,
+  "result_not_backed_by_a_successful_call": 0,
+  "redis_waiting": 0,
+  "redis_in_flight": 0,
+  "redis_delayed": 0,
+  "provider_calls": 107644,
+  "provider_calls_by_outcome": {
+    "client_gone": 176,
+    "error": 5328,
+    "ok": 100006,
+    "rate_limited": 2134
+  },
+  "jobs_executed_more_than_once": 182,
+  "extra_executions": 182,
+  "duplicate_execution_rate": 0.00182,
+  "passed": true,
+  "failures": null
+}
