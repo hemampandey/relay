@@ -88,14 +88,27 @@ function badge(state) {
 const shortId = (id) => id.slice(0, 8);
 const money = (usd) => (usd ? `$${usd.toFixed(6)}` : '$0');
 
-// TODO(me): show times as "12 s ago" / "3 min ago" instead of a clock time,
-// using Intl.RelativeTimeFormat (built into every browser, no library):
-//   const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
-//   rtf.format(-12, 'second')  // "12 seconds ago"
-// Work out the difference from Date.now() and pick seconds, minutes, hours
-// or days depending on how large it is.
+// Clock time, for the tracker's timeline: those entries are written once and
+// never refreshed, so "1 s ago" would soon be wrong.
 function formatTime(iso) {
   return new Date(iso).toLocaleTimeString();
+}
+
+// Relative time ("12 sec. ago"), for lists that refresh every few seconds.
+// Intl.RelativeTimeFormat is built into every browser, so no library is needed.
+const relative = new Intl.RelativeTimeFormat('en', { numeric: 'auto', style: 'short' });
+function timeAgo(iso) {
+  const secs = Math.round((new Date(iso).getTime() - Date.now()) / 1000); // negative = past
+  const abs = Math.abs(secs);
+  if (abs < 60) return relative.format(secs, 'second');
+  if (abs < 3600) return relative.format(Math.round(secs / 60), 'minute');
+  if (abs < 86400) return relative.format(Math.round(secs / 3600), 'hour');
+  return relative.format(Math.round(secs / 86400), 'day');
+}
+
+// A <time> element showing the relative time, with the exact time on hover.
+function timeCell(iso) {
+  return el('time', { datetime: iso, title: new Date(iso).toLocaleString() }, timeAgo(iso));
 }
 
 let toastTimer;
@@ -320,7 +333,7 @@ function jobRow(job) {
     el('td', {}, job.payload?.model ?? ''),
     el('td', {}, job.priority),
     el('td', {}, `${job.attempt} / ${job.max_attempts}`),
-    el('td', {}, formatTime(job.created_at)),
+    el('td', {}, timeCell(job.created_at)),
     el('td', { class: 'num' }, money(job.cost_usd)),
   );
   return tr;
@@ -361,7 +374,8 @@ async function loadFailed() {
     $('#failed-list').replaceChildren(...data.jobs.map((job) => el('li', {},
       el('code', {}, job.id),
       el('span', { class: 'why' }, job.last_error ?? 'No error recorded'),
-      el('span', { class: 'meta' }, `${job.attempt} attempts · ${job.payload?.model ?? ''} · failed ${job.finished_at ? formatTime(job.finished_at) : ''}`),
+      el('span', { class: 'meta' }, `${job.attempt} attempts · ${job.payload?.model ?? ''} · failed `,
+        job.finished_at ? timeCell(job.finished_at) : ''),
       el('button', { type: 'button', onclick: () => retryFailed(job.id) }, 'Retry job'),
     )));
     $('#failed-empty').hidden = data.jobs.length > 0;
