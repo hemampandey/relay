@@ -42,3 +42,96 @@ jobs:
           go-version-file: go.mod
       - name: Integration tests (real Postgres + Redis)
         run: go test -race -count=1 -tags=integration ./integration/...
+
+  # Build every image on every push and PR, so a broken Dockerfile is caught
+  # before merging. Only pushes to main publish them to GitHub Container
+  # Registry (GHCR), tagged with the commit SHA and "latest".
+  images:
+    needs: [lint, test, integration]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # to push to ghcr.io with the built-in GITHUB_TOKEN
+    strategy:
+      matrix:
+        service: [api, worker, scheduler, mockllm]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build${{ github.ref == 'refs/heads/main' && ' and push' || '' }} ${{ matrix.service }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: ${{ matrix.service }}
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/relay-${{ matrix.service }}:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/relay-${{ matrix.service }}:latest
+          # Share the build cache between the four images and across runs.
+          cache-from: type=gha,scope=relay
+          cache-to: type=gha,scope=relay,mode=max
+
+  # Deploy to a Linux server over SSH after images are published. It does
+  # nothing until the DEPLOY_HOST secret exists, so the pipeline stays green
+  # without a server. See docs/deploy.md for the four secrets it needs.
+  deploy:
+    needs: images
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy # never run two deploys at once
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+    steps:
+      - name: No server configured
+        if: env.DEPLOY_HOST == ''
+        run: echo "::notice::DEPLOY_HOST secret is not set, so there is nothing to deploy to. See docs/deploy.md."
+
+      - uses: actions/checkout@v7
+        if: env.DEPLOY_HOST != ''
+
+      - name: Set up SSH
+        if: env.DEPLOY_HOST != ''
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          # The server's host key, pinned (output of `ssh-keyscan <host>`).
+          # Trusting whatever key the host presents on first connect would
+          # let an attacker in the middle impersonate the server.
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      - name: Copy deployment files and roll out
+        if: env.DEPLOY_HOST != ''
+        env:
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          VERSION: ${{ github.sha }}
+        run: |
+          target="$DEPLOY_USER@$DEPLOY_HOST"
+          ssh -i ~/.ssh/id_deploy "$target" 'mkdir -p ~/relay'
+          # Only the Compose file, its configs and the migrations are needed:
+          # the code itself arrives as images.
+          tar czf - deploy/docker-compose.prod.yml deploy/prometheus deploy/grafana migrations |
+            ssh -i ~/.ssh/id_deploy "$target" 'tar xzf - -C ~/relay'
+          ssh -i ~/.ssh/id_deploy "$target" "cd ~/relay && export RELAY_VERSION=$VERSION &&
+            docker compose -f deploy/docker-compose.prod.yml pull &&
+            docker compose -f deploy/docker-compose.prod.yml run --rm migrate up &&
+            docker compose -f deploy/docker-compose.prod.yml up -d --remove-orphans"
+
+      - name: Smoke test
+        if: env.DEPLOY_HOST != ''
+        run: |
+          for _ in $(seq 1 30); do
+            curl -fsS "http://$DEPLOY_HOST:8080/readyz" && exit 0
+            sleep 2
+          done
+          echo "::error::Relay did not become ready on $DEPLOY_HOST"
+          exit 1
