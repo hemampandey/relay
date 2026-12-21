@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay</title>
+  <meta name="description" content="Relay: a task queue that runs slow, failure-prone LLM jobs reliably.">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="masthead">
+    <div class="brand">
+      <span class="wordmark">Relay</span>
+      <span class="tagline">Reliable queue for LLM jobs</span>
+    </div>
+    <div class="keybox" id="keybox" hidden>
+      <span class="keybox-label">API key</span>
+      <code id="key-hint"></code>
+      <button type="button" class="link" id="forget-key">Change key</button>
+    </div>
+  </header>
+
+  <!-- The line: Relay's job lifecycle (internal/job/state.go) drawn as a
+       transit map. Each state is a station with a live count; retries loop
+       back to Queued; failed and cancelled jobs end on sidings. -->
+  <section class="line" aria-labelledby="line-title">
+    <div class="line-head">
+      <h2 id="line-title">Your jobs, last 24 hours</h2>
+      <p class="line-note">Select a station to list its jobs.</p>
+    </div>
+    <svg class="map" viewBox="0 -16 960 316" role="group" aria-labelledby="line-title">
+      <path class="track track-retry" d="M540 110 C540 196 498 214 420 214 C342 214 300 196 300 110"/>
+      <path class="track track-dead" d="M540 110 C566 110 598 214 680 214 L770 214"/>
+      <path class="track track-cancel" d="M300 110 C300 58 262 40 206 40 L140 40"/>
+      <path class="track track-main" d="M70 110 L870 110"/>
+      <path class="buffer" d="M770 200 L770 228 M140 26 L140 54 M870 96 L870 124"/>
+
+      <g class="station" data-state="scheduled" data-x="80" data-y="110" transform="translate(80 110)">
+        <circle r="14"/><text class="station-name" y="-30">Scheduled</text><text class="station-count" y="46" data-count>–</text>
+      </g>
+      <g class="station" data-state="queued" data-x="300" data-y="110" transform="translate(300 110)">
+        <circle r="14"/><text class="station-name" y="-30">Queued</text><text class="station-count station-count-start" x="24" y="48" data-count>–</text>
+      </g>
+      <g class="station" data-state="running" data-x="540" data-y="110" transform="translate(540 110)">
+        <circle r="14"/><text class="station-name" y="-30">Running</text><text class="station-count station-count-end" x="-24" y="48" data-count>–</text>
+      </g>
+      <g class="station" data-state="succeeded" data-x="810" data-y="110" transform="translate(810 110)">
+        <circle r="14"/><text class="station-name" y="-30">Succeeded</text><text class="station-count" y="46" data-count>–</text>
+      </g>
+      <g class="station" data-state="retrying" data-x="420" data-y="214" transform="translate(420 214)">
+        <circle r="14"/><text class="station-name" y="40">Retrying</text><text class="station-count" y="72" data-count>–</text>
+      </g>
+      <g class="station" data-state="dead" data-x="720" data-y="214" transform="translate(720 214)">
+        <circle r="14"/><text class="station-name" y="40">Failed</text><text class="station-count" y="72" data-count>–</text>
+      </g>
+      <g class="station" data-state="cancelled" data-x="200" data-y="40" transform="translate(200 40)">
+        <circle r="14"/><text class="station-name" y="-26">Cancelled</text><text class="station-count station-count-small" y="46" data-count>–</text>
+      </g>
+
+      <!-- The baton marks the job you are tracking; it moves station to station. -->
+      <g class="baton" id="baton" aria-hidden="true">
+        <circle class="baton-halo" r="22"/><circle class="baton-core" r="7"/>
+      </g>
+    </svg>
+    <dl class="queue-now" aria-label="Queue right now">
+      <div><dt>Waiting for a worker</dt><dd id="q-waiting">–</dd></div>
+      <div><dt>Being worked on</dt><dd id="q-inflight">–</dd></div>
+      <div><dt>Waiting to retry or for their start time</dt><dd id="q-delayed">–</dd></div>
+    </dl>
+  </section>
+
+  <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+    <button type="button" role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true">Overview</button>
+    <button type="button" role="tab" id="tab-submit" aria-controls="panel-submit" aria-selected="false" tabindex="-1">Submit a job</button>
+    <button type="button" role="tab" id="tab-jobs" aria-controls="panel-jobs" aria-selected="false" tabindex="-1">Jobs</button>
+    <button type="button" role="tab" id="tab-failed" aria-controls="panel-failed" aria-selected="false" tabindex="-1">Failed jobs</button>
+    <button type="button" role="tab" id="tab-connect" aria-controls="panel-connect" aria-selected="false" tabindex="-1">Connect your app</button>
+    <button type="button" role="tab" id="tab-providers" aria-controls="panel-providers" aria-selected="false" tabindex="-1">Providers</button>
+  </nav>
+
+  <main id="main">
+    <!-- Shown instead of the panels until an API key is entered. -->
+    <section class="panel keygate" id="keygate" hidden>
+      <h2>Enter an API key</h2>
+      <p>The dashboard uses the same API as your apps, so it needs one of the keys configured on this server in <code>RELAY_API_KEYS</code>. The key stays in this browser tab only.</p>
+      <form id="key-form" class="key-form">
+        <label for="key-input">API key</label>
+        <div class="row">
+          <input id="key-input" name="key" type="password" autocomplete="off" required spellcheck="false">
+          <button type="submit" class="primary">Use this key</button>
+        </div>
+        <p class="error" id="key-error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section class="panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <div class="cols">
+        <div class="prose">
+          <h2>What Relay does</h2>
+          <p>Calls to LLM providers are slow, often 30 to 60 seconds, and they fail in ordinary ways: timeouts, server errors, and "too many requests". Relay takes those calls out of your request path. Your app submits a job and gets an ID back in milliseconds; Relay runs the job on a pool of workers and keeps at it until it finishes.</p>
+          <p>Jobs survive the things that usually lose them. Failed calls are retried with growing, randomized delays. A worker that crashes mid-job has its job picked up by another. A user who clicks "Generate" twice gets one job, not two. Every job records the tokens it used and what it cost.</p>
+          <p>The line above is every job's route, and the numbers are live.</p>
+        </div>
+        <div>
+          <h2>Reading the line</h2>
+          <dl class="legend">
+            <div><dt><span class="dot" data-state="scheduled"></span>Scheduled</dt><dd>Submitted with a start time in the future.</dd></div>
+            <div><dt><span class="dot" data-state="queued"></span>Queued</dt><dd>Waiting for a free worker. High-priority jobs go first.</dd></div>
+            <div><dt><span class="dot" data-state="running"></span>Running</dt><dd>A worker is calling the provider.</dd></div>
+            <div><dt><span class="dot" data-state="retrying"></span>Retrying</dt><dd>The call failed in a way worth retrying; the job waits, then rejoins the queue.</dd></div>
+            <div><dt><span class="dot" data-state="succeeded"></span>Succeeded</dt><dd>Finished, with its result, tokens and cost saved.</dd></div>
+            <div><dt><span class="dot" data-state="dead"></span>Failed</dt><dd>Out of attempts, or failed in a way retrying can't fix. You can send it back from <em>Failed jobs</em>.</dd></div>
+            <div><dt><span class="dot" data-state="cancelled"></span>Cancelled</dt><dd>Stopped before a worker started it.</dd></div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-submit" role="tabpanel" aria-labelledby="tab-submit" hidden>
+      <div class="cols">
+        <form id="submit-form" class="job-form" novalidate>
+          <h2>Submit a job</h2>
+          <label for="f-prompt">Prompt</label>
+          <textarea id="f-prompt" name="prompt" rows="5" required>Generate 5 multiple-choice questions about photosynthesis.</textarea>
+
+          <div class="grid2">
+            <div>
+              <label for="f-provider">Provider</label>
+              <select id="f-provider" name="provider"></select>
+            </div>
+            <div>
+              <label for="f-model">Model</label>
+              <input id="f-model" name="model" value="small" required spellcheck="false">
+            </div>
+          </div>
+
+          <fieldset class="segmented">
+            <legend>Priority</legend>
+            <label><input type="radio" name="priority" value="normal" checked> Normal</label>
+            <label><input type="radio" name="priority" value="high"> High</label>
+          </fieldset>
+
+          <details class="more">
+            <summary>More options</summary>
+            <div class="grid2">
+              <div>
+                <label for="f-attempts">Maximum attempts</label>
+                <input id="f-attempts" name="max_attempts" type="number" min="1" max="20" value="5">
+              </div>
+              <div>
+                <label for="f-runat">Start at <span class="hint">(optional)</span></label>
+                <input id="f-runat" name="run_at" type="datetime-local">
+              </div>
+            </div>
+            <label for="f-idem">Idempotency key <span class="hint">(optional)</span></label>
+            <input id="f-idem" name="idempotency_key" maxlength="255" spellcheck="false" placeholder="e.g. order-1042-summary">
+            <p class="hint">Submitting again with the same key returns the original job instead of creating another.</p>
+          </details>
+
+          <button type="submit" class="primary" id="submit-btn">Submit job</button>
+          <p class="error" id="submit-error" role="alert" hidden></p>
+        </form>
+
+        <aside class="tracker" id="tracker" aria-live="polite">
+          <h2>Tracking</h2>
+          <p class="empty" id="tracker-empty">Submit a job and follow it here. Its marker moves along the line as its state changes.</p>
+          <div id="tracker-body" hidden>
+            <p class="job-id"><code id="t-id"></code></p>
+            <p><span class="badge" id="t-state"></span> <span class="muted" id="t-attempt"></span></p>
+            <ol class="timeline" id="t-timeline"></ol>
+            <dl class="facts" id="t-facts"></dl>
+            <pre class="result" id="t-result" hidden></pre>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-jobs" role="tabpanel" aria-labelledby="tab-jobs" hidden>
+      <div class="panel-head">
+        <h2>Jobs</h2>
+        <div class="filters" id="state-filters" role="group" aria-label="Show jobs in state"></div>
+      </div>
+      <div class="table-wrap">
+        <table class="jobs">
+          <thead><tr><th scope="col">State</th><th scope="col">Job</th><th scope="col">Model</th><th scope="col">Priority</th><th scope="col">Attempts</th><th scope="col">Created</th><th scope="col" class="num">Cost</th></tr></thead>
+          <tbody id="jobs-body"></tbody>
+        </table>
+      </div>
+      <p class="empty" id="jobs-empty" hidden></p>
+      <div class="detail" id="job-detail" hidden>
+        <div class="panel-head">
+          <h3>Job <code id="d-id"></code></h3>
+          <div class="actions">
+            <button type="button" id="d-track">Track on the line</button>
+            <button type="button" class="danger" id="d-cancel" hidden>Cancel job</button>
+          </div>
+        </div>
+        <pre class="result" id="d-json"></pre>
+      </div>
+    </section>
+
+    <section class="panel" id="panel-failed" role="tabpanel" aria-labelledby="tab-failed" hidden>
+      <div class="panel-head">
+        <h2>Failed jobs</h2>
+        <p class="muted">Jobs that ran out of attempts or failed in a way retrying can't fix. Retrying gives a job a fresh set of attempts.</p>
+      </div>
+      <ul class="failed" id="failed-list"></ul>
+      <p class="empty" id="failed-empty" hidden>No failed jobs. Jobs land here only after every attempt has failed.</p>
+    </section>
+
+    <section class="panel" id="panel-connect" role="tabpanel" aria-labelledby="tab-connect" hidden>
+      <div class="prose wide">
+        <h2>Connect your app</h2>
+        <p>Any app can hand its slow LLM calls to Relay over HTTP. Submit a job, keep the ID, and check back for the result. Use your own key in place of <code>$RELAY_API_KEY</code>; keys are configured on the server in <code>RELAY_API_KEYS</code>.</p>
+        <p>Send an <code>Idempotency-Key</code> header so a retried or double-clicked request can never create a second job.</p>
+      </div>
+      <div class="snippets" id="snippets"></div>
+    </section>
+
+    <section class="panel" id="panel-providers" role="tabpanel" aria-labelledby="tab-providers" hidden>
+      <div class="cols">
+        <div>
+          <h2>Providers</h2>
+          <ul class="providers" id="providers-list"></ul>
+        </div>
+        <div class="prose">
+          <h2>Adding a provider</h2>
+          <p>Providers are switched on in the server's configuration, not from this page, so keys for paid APIs stay on the server and never pass through a browser.</p>
+          <p>To enable OpenAI, set <code>RELAY_OPENAI_API_KEY</code> for the API and workers and restart them. <code>RELAY_RATE_LIMITS</code> sets each provider's requests and tokens per minute, shared by all workers; <code>RELAY_PRICES</code> sets the cost per million tokens for each model.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
