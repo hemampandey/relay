@@ -1,0 +1,5 @@
+workers=1 concurrency=32 jobs=10000 seconds=1.42 jobs_per_sec=7057.5 worker_cpu_seconds=2.04
+workers=1 concurrency=32 jobs=10000 seconds=1.28 jobs_per_sec=7836.7 worker_cpu_seconds=1.83
+workers=1 concurrency=32 jobs=10000 seconds=1.35 jobs_per_sec=7384.1 worker_cpu_seconds=1.95
+workers=1 concurrency=32 jobs=10000 seconds=1.26 jobs_per_sec=7906.2 worker_cpu_seconds=1.83
+workers=1 concurrency=32 jobs=10000 seconds=1.51 jobs_per_sec=6610.0 worker_cpu_seconds=1.9
